@@ -13144,6 +13144,7 @@ impl Meter {
         self.line_frames += 1;
         self.plots.frame();
         crate::overlay::perf::frame();
+        crate::telemetry::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -13252,6 +13253,20 @@ impl Meter {
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         crate::overlay::perf::second(busy, copy_mb);
+        crate::telemetry::second(crate::telemetry::SecondSample {
+            fps,
+            frame_ms: ms,
+            prep_ms: cpu,
+            gpu_ms: gpu,
+            // Not a number where the card's clock was not watched: written as null.
+            gpu_busy_pct: busy.unwrap_or(f64::NAN),
+            copy_ms,
+            copy_mb,
+            back_ms,
+            back_mb,
+            draws,
+            dropped,
+        });
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -14371,6 +14386,7 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
+    crate::telemetry::presented();
     if result.0 == 0 {
         return;
     }
