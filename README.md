@@ -26,6 +26,10 @@ Snapshots taken 2026-12-06.
   buffer count without a rebuild, to test the 2 versus 4 change from `5-CNF-larp-GTA-6/`. Ignored
   when Streamline frame generation owns the swap chain (that path has `LARP_SL_BUFFERS`). Not yet
   compiled for Windows or run in the game.
+- `docs/launchers/6-Play-SeriesX-RTX4090-5950X-64GB.bat`: a launcher profile for an RTX 4090,
+  Ryzen 9 5950X and 64 GB of RAM. It only sets switches the layer already documents (4K, DLSS
+  quality, HDR10, DLSS frame generation 2x, 24 compile threads) and writes a telemetry file per
+  run. Not yet run on Windows.
 
 ## Measuring a change
 
