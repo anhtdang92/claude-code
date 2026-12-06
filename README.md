@@ -22,6 +22,21 @@ Snapshots taken 2026-12-06.
   `LARP_TELEMETRY_JSONL=<file>` to write one JSON line per interval (FPS, frame time, 1% lows, GPU
   time, RAM, VRAM, pipeline counts); `LARP_TELEMETRY_INTERVAL_MS` sets the interval (250 to 5000,
   default 500). Not yet compiled for Windows or run in the game.
+- `LARP_SWAP_BUFFERS` (2 to 8, default 2) in `crates/larp-gpu/src/host.rs`: the swap chain's back
+  buffer count without a rebuild, to test the 2 versus 4 change from `5-CNF-larp-GTA-6/`. Ignored
+  when Streamline frame generation owns the swap chain (that path has `LARP_SL_BUFFERS`). Not yet
+  compiled for Windows or run in the game.
+
+## Measuring a change
+
+1. Run the same route twice with only one variable changed, each with its own telemetry file:
+   `set LARP_TELEMETRY_JSONL=logs\run-a.jsonl`, then `set LARP_SWAP_BUFFERS=4` and
+   `logs\run-b.jsonl` for the second run.
+2. Discard the first minutes of each file (shader and pipeline warm-up; `pipelines_compiling` and
+   `pipelines_queued` should be 0).
+3. Compare `fps`, `p1_low_ms`, `p01_low_ms`, `frame_ms`, `vram_used_gb` and `ram_gb`.
+4. Telemetry has no CPU utilization field; record that separately (for example per-core load in
+   Task Manager or HWiNFO) if the dual-CCD behaviour is being checked.
 
 ## Not included
 

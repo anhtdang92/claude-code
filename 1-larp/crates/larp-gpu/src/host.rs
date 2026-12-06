@@ -12928,9 +12928,22 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// frame generation owns it (`crate::slfg::buffers`). `LARP_SWAP_BUFFERS`
+/// (2 to 8) names another count for the first case, to measure one against
+/// the other without a rebuild.
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let asked =
+            std::env::var("LARP_SWAP_BUFFERS").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (2..=8).contains(n));
+        if let Some(n) = asked {
+            tracing::info!(buffers = n, "swap chain: back buffer count from LARP_SWAP_BUFFERS");
+        }
+        asked.unwrap_or(BUFFERS)
+    })
 }
 
 /// Whether the swap chain was made to present without waiting for the
