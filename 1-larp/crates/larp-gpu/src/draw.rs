@@ -1704,6 +1704,11 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// The keys of `by_watch` in order, by the power of two their length
+    /// lies in (`watch_class`): a change of host copies finds the ranges
+    /// it meets there without a look at every one (some 60,000 ranges at
+    /// every pass were a third of it).
+    watch_index: Vec<std::collections::BTreeSet<(u64, u64)>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1777,6 +1782,9 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                if let Some(class) = self.watch_index.get_mut(watch_class(was.watch)) {
+                    class.remove(&was.watch);
+                }
             }
         }
         Some(was)
@@ -1796,7 +1804,14 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let at = self.by_watch.entry(picked.watch).or_default();
+        if at.is_empty() {
+            if self.watch_index.is_empty() {
+                self.watch_index.resize_with(64, Default::default);
+            }
+            self.watch_index[watch_class(picked.watch)].insert(picked.watch);
+        }
+        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -1816,6 +1831,13 @@ impl Picks {
             _ => None,
         }
     }
+}
+
+/// The class of a watched range in [`Picks::watch_index`]: the power of
+/// two its length lies in (a length of `2^k` to `2^(k+1) - 1`; an empty one
+/// with those of one byte).
+fn watch_class((start, end): (u64, u64)) -> usize {
+    (63 - end.saturating_sub(start).max(1).leading_zeros()) as usize
 }
 
 /// `ranges` in order, those that meet joined.
@@ -3745,9 +3767,32 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    let classes = picks.watch_index.iter().filter(|class| !class.is_empty()).count();
+                    if changes.len() * classes * 8 < picks.by_watch.len() {
+                        // Per class of length, the ranges that begin before
+                        // the change ends and no further before its start
+                        // than the class's longest: of those, the ones that
+                        // end past its start meet it (as `meets` has it).
+                        for (k, class) in picks.watch_index.iter().enumerate() {
+                            if class.is_empty() {
+                                continue;
+                            }
+                            let longest = if k >= 63 { u64::MAX } else { (1u64 << (k + 1)) - 1 };
+                            for &(start, end) in &changes {
+                                for watch in class.range((start.saturating_sub(longest), 0)..(end, 0)) {
+                                    if watch.1 > start
+                                        && let Some(at) = picks.by_watch.get(watch)
+                                    {
+                                        slots.extend(at.iter().copied());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
                     }
                 }
