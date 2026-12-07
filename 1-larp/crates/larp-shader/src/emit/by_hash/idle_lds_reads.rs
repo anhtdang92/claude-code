@@ -21,8 +21,6 @@
     0xf0aa2b1e79275592, // CS_ScanMip3
     0x71883e40620a567a, // CS_TemporalResolve2_Opaque_FrameStatistics
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
-    0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
-    0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
@@ -36,8 +34,6 @@
     //   `s_andn2_b64` after it (0x454-0x470 / 0x468-0x490) take out of EXEC: v22, the address
     //   register, is set to 0 under that EXEC (0x4ac / 0x4d4), and a lane outside it still holds
     //   a gathered texel's bits there (`image_gather4_lz v[20:23]`, 0xe8 / 0xf8).
-    0x5dc3b25986622949, // CS_TV_Tiled
-    0x6f225b641c5b0708, // TV_Tiled_LocalLights
     // The other programs that read LDS in a form with skips or early-outs left out and have no
     // replacement shader: the same holds for each (every `ds_read` behind a branch left out is
     // reached by the lanes the console kept from it), the places not listed one by one.
