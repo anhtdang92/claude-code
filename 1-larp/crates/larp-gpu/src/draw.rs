@@ -575,20 +575,49 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
+/// Whether a [`Memo`] keeps the answers for pieces' addresses by the slot of
+/// their buffer (`LARP_MEMO_BORROW`, on unless `0`): off, each is kept by
+/// its own address and length, as before, and the first ask for every other
+/// address of a slot takes the lock of the slots' copies
+/// (`crate::pieces::answer`).
+fn memo_by_slot() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::on_by_default("LARP_MEMO_BORROW"));
+    *ON
+}
+
+/// The length a [`Memo`] keeps a slot of pieces' answer under: no ask has it.
+const MEMO_SLOT_LEN: u64 = u64::MAX;
+
+/// What a [`Memo`] keeps the answer for `len` bytes at `address` under: with
+/// `slot` (the start of the slot of pieces' addresses that holds `address`,
+/// `crate::pieces::slot_key`), the slot's start, since every address of a
+/// slot is answered with the slot's one copy whatever the length
+/// (`crate::pieces::answer`); else the two as they are.
+fn memo_key(address: u64, len: u64, slot: Option<u64>) -> (u64, u64) {
+    match slot {
+        Some(start) => (start, MEMO_SLOT_LEN),
+        None => (address, len),
+    }
+}
+
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
-/// length), one per slot by a hash of the two (a later answer takes the
+/// length), or for a piece's address by the slot of its buffer
+/// ([`memo_key`]), one per slot by a hash of the two (a later answer takes the
 /// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
-/// for an address is told, `crate::shadow`), in the frame it was given in.
+/// for an address is told, `crate::shadow`; a slot of pieces' copy is set
+/// and taken away with a change told, `crate::pieces`), in the frame it was
+/// given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
 /// when the list's tables are done or its state cleared: it holds copies no
 /// longer than the list's own refreshes do, and never keeps a window of
 /// memory outside buffers from being let go once its list has run
 /// (`crate::shadow::let_go_idle` lets one go only when nothing else holds
-/// it).
-#[derive(Default)]
-struct Memo {
-    slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+/// it). An answer is lent, not counted: an asker that keeps it past its next
+/// ask takes a hold of its own.
+struct Memo<T = std::sync::Arc<crate::shadow::Shadow>> {
+    slots: Vec<Option<(u64, u64, T)>>,
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes and the frame the answers were given at.
@@ -596,7 +625,13 @@ struct Memo {
     frame: u64,
 }
 
-impl Memo {
+impl<T> Default for Memo<T> {
+    fn default() -> Self {
+        Self { slots: Vec::new(), filled: 0, seq: 0, frame: 0 }
+    }
+}
+
+impl<T> Memo<T> {
     fn clear(&mut self) {
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
@@ -604,17 +639,63 @@ impl Memo {
         }
     }
 
+    /// The answers stand for asks at the count of changes `seq` in `frame`:
+    /// emptied if either moved since they were given.
+    fn stand(&mut self, seq: u64, frame: u64) {
+        if seq != self.seq || frame != self.frame {
+            self.clear();
+            self.seq = seq;
+            self.frame = frame;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(MEMO_SLOTS, || None);
+        }
+    }
+
+    /// The slot an answer kept under `key` has (after [`Memo::stand`]).
+    fn slot(key: (u64, u64)) -> usize {
+        let h = (key.0 ^ key.0 >> 17 ^ key.1.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> 58) as usize % MEMO_SLOTS
+    }
+
+    /// Whether an answer is kept under `key`.
+    fn keeps(&self, key: (u64, u64)) -> bool {
+        matches!(&self.slots[Self::slot(key)], Some((a, l, _)) if (*a, *l) == key)
+    }
+
+    /// The answer kept under `key`.
+    fn kept(&self, key: (u64, u64)) -> Option<&T> {
+        match &self.slots[Self::slot(key)] {
+            Some((a, l, answer)) if (*a, *l) == key => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// `answer` kept under `key` (in place of what its slot held), lent.
+    fn keep(&mut self, key: (u64, u64), answer: T) -> &T {
+        let i = Self::slot(key);
+        if self.slots[i].is_none() {
+            self.filled += 1;
+        }
+        &self.slots[i].insert((key.0, key.1, answer)).2
+    }
+}
+
+impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// found and kept. Lent for as long as the memo is not asked again: the
+    /// fed heap's copy is never let go, and a kept one is held by its slot.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
         // Bytes of the fed heap: its one copy, which every title buffer in
         // the heap answers with and no change replaces
-        // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
+        // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept,
+        // no hold taken. (In the heap with its copy not yet made: found as
+        // any other, below.)
         if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
             #[cfg(feature = "diagnostics")]
             {
@@ -632,25 +713,16 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
-        let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
-            self.clear();
-            self.seq = seq;
-            self.frame = frame;
-        }
-        if self.slots.is_empty() {
-            self.slots.resize_with(MEMO_SLOTS, || None);
-        }
-        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        self.stand(crate::descriptor::stage::seq(), crate::frame::current());
+        // A piece's address: its slot's copy, whatever the address in it
+        // (`LARP_MEMO_BORROW=0`: by its own address and length, as before).
+        let slot = if memo_by_slot() { crate::pieces::slot_key(address) } else { None };
+        let key = memo_key(address, len, slot);
+        if self.keeps(key) {
+            let shadow = self.kept(key)?;
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -667,7 +739,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(shadow);
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -677,14 +749,8 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
-            self.slots[i] = Some((address, len, shadow.clone()));
-        }
-        found
+        let found = crate::shadow::find(address, len)?;
+        Some(self.keep(key, found))
     }
 }
 
@@ -1570,15 +1636,15 @@ fn table_constants(
         && crate::host::flights_write(address as usize, address as usize + size as usize)
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
         && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -2023,7 +2089,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -3242,7 +3308,8 @@ impl State {
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
-                let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
+                // (Kept with the recording: a hold of its own.)
+                let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex).cloned() else {
                     whole = false;
                     continue;
                 };
@@ -3268,7 +3335,7 @@ impl State {
             self.input_index = None;
             self.input_copies.retain(|c| !c.0);
             let v = self.index;
-            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
+            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index).cloned() else {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
@@ -3500,7 +3567,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find(a, 1, Asker::ViewBias).cloned()
                         });
                         continue;
                     }
@@ -3797,7 +3864,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, s, address, size, s.left(address));
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
@@ -6980,12 +7047,13 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        // (Held across the count's ask and the execution: holds of their own.)
+        let Some(args) = self.memo.find(arguments, len, Asker::Indirect).cloned() else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+            Some(at) => match self.memo.find(at, 4, Asker::Indirect).cloned() {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
@@ -8023,6 +8091,52 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two addresses of one slot of pieces' addresses share a memo slot
+    /// whatever their lengths; another slot's and a plain address do not.
+    #[test]
+    fn memo_keeps_a_slot_of_pieces_once() {
+        let (base, size) = (0x40_0000_0000_u64, 4 * crate::pieces::LARGE);
+        let key = |address, len| memo_key(address, len, crate::pieces::slot_key_in(base, size, address));
+        let (a, b) = (key(base + 0x100, 1), key(base + 0x7ff_ff00, 4096));
+        assert_eq!(a, b);
+        assert_eq!(Memo::<u32>::slot(a), Memo::<u32>::slot(b));
+        assert_ne!(a, key(base + crate::pieces::LARGE, 1));
+        // Outside the range, and with the switch off: by address and length.
+        assert_eq!(key(0x1000, 16), (0x1000, 16));
+        assert_ne!(memo_key(base + 0x100, 1, None), memo_key(base + 0x7ff_ff00, 4096, None));
+
+        let mut memo = Memo::<u32>::default();
+        memo.stand(7, 3);
+        assert!(!memo.keeps(a));
+        assert_eq!(*memo.keep(a, 11), 11);
+        assert_eq!(memo.kept(b), Some(&11));
+        assert_eq!(memo.filled, 1);
+        // The same count and frame: the answer stands.
+        memo.stand(7, 3);
+        assert_eq!(memo.kept(b), Some(&11));
+    }
+
+    /// A move of the count of changes empties the memo, as a new frame does.
+    #[test]
+    fn memo_is_emptied_by_a_change_or_a_frame() {
+        let key = memo_key(0x40_0000_0000, MEMO_SLOT_LEN, Some(0x40_0000_0000));
+        let plain = memo_key(0x2000, 64, None);
+        let mut memo = Memo::<u32>::default();
+        memo.stand(7, 3);
+        memo.keep(key, 1);
+        memo.keep(plain, 2);
+        assert_eq!(memo.filled, 2);
+        memo.stand(8, 3);
+        assert_eq!((memo.kept(key), memo.kept(plain), memo.filled), (None, None, 0));
+        memo.keep(key, 3);
+        memo.stand(8, 4);
+        assert_eq!((memo.kept(key), memo.filled), (None, 0));
+        // A later answer takes the slot of the one it replaces.
+        memo.keep(key, 4);
+        assert_eq!(*memo.keep(key, 5), 5);
+        assert_eq!((memo.kept(key), memo.filled), (Some(&5), 1));
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).

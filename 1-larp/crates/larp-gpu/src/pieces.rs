@@ -330,6 +330,23 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+/// The start of the slot that holds `address`, a piece's address; None
+/// outside the range. Every address of a slot is answered with the slot's
+/// one host copy ([`answer`]), so an answer kept by this stands for them all
+/// (`crate::draw`'s memo) until a change of the slot's copy is told
+/// (`crate::descriptor::stage::changed`, at each of its settings).
+#[inline]
+pub(crate) fn slot_key(address: u64) -> Option<u64> {
+    slot_key_in(RANGE[0].load(Relaxed), RANGE[1].load(Relaxed), address)
+}
+
+/// [`slot_key`] for a range of `size` bytes at `base`.
+#[inline]
+pub(crate) fn slot_key_in(base: u64, size: u64, address: u64) -> Option<u64> {
+    let at = address.wrapping_sub(base);
+    (at < size).then(|| base + at / LARGE * LARGE)
+}
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
@@ -1548,5 +1565,26 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Addresses of one slot have the slot's start for a key, the next
+    /// slot's another, and an address outside the range none.
+    #[test]
+    fn slot_key_is_the_start_of_the_slot() {
+        let (base, size) = (0x40_0000_0000, 4 * LARGE);
+        assert_eq!(slot_key_in(base, size, base), Some(base));
+        assert_eq!(slot_key_in(base, size, base + 0x1234), Some(base));
+        assert_eq!(slot_key_in(base, size, base + LARGE - 1), Some(base));
+        assert_eq!(slot_key_in(base, size, base + LARGE), Some(base + LARGE));
+        assert_eq!(slot_key_in(base, size, base + 3 * LARGE + 256), Some(base + 3 * LARGE));
+        assert_eq!(slot_key_in(base, size, base - 1), None);
+        assert_eq!(slot_key_in(base, size, base + size), None);
+        // Before the range is reserved: no address is a piece's.
+        assert_eq!(slot_key_in(0, 0, 0x1000), None);
     }
 }
