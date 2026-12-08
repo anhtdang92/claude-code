@@ -8,7 +8,7 @@ No game files and no prebuilt executables are in this repository.
 
 | Priority | Folder | Upstream | Commit | Focus |
 |---|---|---|---|---|
-| 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | f541e3e (synced 2026-12-07) | General optimization, DLSS, HDR, ray tracing |
+| 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | 9b3d8db (synced 2026-12-08) | General optimization, DLSS, HDR, ray tracing |
 | 2 | `2-LarpNvid/` | https://github.com/kayden1125/LarpNvid | 040943e | NVIDIA-specific optimization |
 | 5 | `5-CNF-larp-GTA-6/` | https://github.com/roystonfernz21/CNF-larp-GTA-6 | d6dfa46 | HDR and additional fixes |
 | 6 | `6-Acontese-Nvidia/` | https://github.com/baianoleek/Acontese-Nvidia | c1e5061 | NVIDIA-focused experimental fork |
