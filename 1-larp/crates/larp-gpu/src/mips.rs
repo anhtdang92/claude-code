@@ -1110,9 +1110,13 @@ pub fn landed(into: Destination, ok: bool) {
     // The texture of an upload about to be queued is made here, on the
     // storage worker, not by the drain of the next submission on the submit
     // thread (`Host::mips_send`, which makes it for every op it takes): once,
-    // in the same state, whoever asks first.
+    // in the same state, whoever asks first. Made before the handle is
+    // looked up again below (the making is not for under the handles'
+    // lock): where the title released the handle while this detiled, the
+    // upload is not queued, and the texture, which no drain would have
+    // made, is retired when `hosted` goes at the end of this.
     if d.upload.is_some() && premake() {
-        let _ = hosted.texture(crate::texevents::Maker::Thread);
+        let _ = hosted.texture(crate::texevents::Maker::Worker);
     }
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
@@ -1136,7 +1140,8 @@ pub fn landed(into: Destination, ok: bool) {
 
 /// `LARP_MIP_PREMAKE` (on by default, read once; `0` turns it off): a mip
 /// handle's texture is made by the storage worker that detiles its first
-/// upload ([`landed`]), not by the drain that sends the upload.
+/// upload ([`landed`]), not by the drain that sends the upload. Counted as
+/// `crate::texevents::Maker::Worker`'s.
 fn premake() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_MIP_PREMAKE"))

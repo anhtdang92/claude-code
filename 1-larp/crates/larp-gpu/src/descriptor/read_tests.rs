@@ -131,3 +131,20 @@ fn a_direct_read_gives_the_words_the_read_by_the_stripe_gives() {
     let words = super::direct_record(&raw const none.0 as u64);
     assert!(super::record_of(&words).is_none() && super::view_of(&words).is_none());
 }
+
+#[test]
+fn a_write_at_a_record_another_thread_read_direct_is_seen() {
+    use super::direct_seen::{read, written};
+    #[repr(align(32))]
+    struct Slot([u32; 8]);
+    let slots = [const { Slot([0; 8]) }; 2];
+    let (handle, other) = (&raw const slots[0].0 as u64, &raw const slots[1].0 as u64);
+    // Nothing read there yet: no write of it counts.
+    assert!(!std::thread::scope(|s| s.spawn(|| written(handle)).join().unwrap()));
+    read(handle);
+    // The reader's own write (a table it fills again) does not count;
+    // another thread's just after does, at that record only.
+    assert!(!written(handle));
+    let (there, beside) = std::thread::scope(|s| s.spawn(|| (written(handle), written(other))).join().unwrap());
+    assert!(there && !beside);
+}

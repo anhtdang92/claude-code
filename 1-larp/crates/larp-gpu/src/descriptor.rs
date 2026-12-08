@@ -1268,6 +1268,10 @@ pub(crate) fn writing(handle: u64) -> Writing {
     stripe.fetch_add(1, Ordering::Relaxed);
     // The count is seen before any of the record's words.
     fence(Ordering::Release);
+    #[cfg(feature = "diagnostics")]
+    if direct_read() && direct_seen::written(handle) {
+        DIRECT_WRITTEN.fetch_add(1, Ordering::Relaxed);
+    }
     Writing(stripe)
 }
 
@@ -1333,21 +1337,93 @@ static READ_SLEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// words for.
 #[cfg(feature = "diagnostics")]
 static DIRECT_DIFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostics, since the last line: writes of the layer's ([`writing`]) at
+/// a record another thread read with no stripe a moment before
+/// ([`direct_seen`]). [`DIRECT_DIFFERED`] counts only a write that lands
+/// between a direct read and the read by the stripe right after it, which
+/// one at any other time passes by; this counts what `LARP_TABLE_DIRECT_READ`
+/// rests on, that the layer writes no record of a transient table in use.
+#[cfg(feature = "diagnostics")]
+static DIRECT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The records read with no stripe of late ([`direct_record`]), for the
+/// layer's writes to be held against ([`DIRECT_WRITTEN`]): by slot, the
+/// record last read there, who read it and when. Diagnostics builds with
+/// `LARP_TABLE_DIRECT_READ` keep it; no lock, a word a slot.
+#[cfg(any(test, feature = "diagnostics"))]
+mod direct_seen {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// A write this long after the read at most is counted: a few frames,
+    /// longer than a list holds a transient table. A table's slots filled
+    /// again later by another thread's copies are not the layer writing
+    /// under a reader.
+    const NEAR_MS: u64 = 100;
+    const SLOTS: usize = 4096;
+    /// The low 32 bits of the record's slot number, the reader's thread
+    /// (8 bits), the milliseconds since the first read (24 bits); 0 for none.
+    static SEEN: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    /// This thread, in 8 bits (two threads in 256 share one: their writes
+    /// pass for the reader's own).
+    fn thread() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static ID: u64 = NEXT.fetch_add(1, Relaxed) & 0xff;
+        }
+        ID.with(|id| *id)
+    }
+
+    fn now() -> u64 {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_millis() as u64 & 0xff_ffff
+    }
+
+    fn slot(handle: u64) -> u64 {
+        (handle >> 5) & 0xffff_ffff
+    }
+
+    /// This thread read the record at `handle` with no stripe.
+    pub(super) fn read(handle: u64) {
+        let slot = slot(handle);
+        // (Never 0, which is none.)
+        let word = (slot << 32 | thread() << 24 | now()).max(1);
+        SEEN[slot as usize % SLOTS].store(word, Relaxed);
+    }
+
+    /// Whether another thread read the record at `handle` with no stripe
+    /// in the [`NEAR_MS`] before now: asked by a write of it.
+    pub(super) fn written(handle: u64) -> bool {
+        let slot = slot(handle);
+        let seen = SEEN[slot as usize % SLOTS].load(Relaxed);
+        if seen == 0 || seen >> 32 != slot {
+            return false;
+        }
+        (seen >> 24) & 0xff != thread() && (now().wrapping_sub(seen) & 0xff_ffff) <= NEAR_MS
+    }
+}
 
 /// The periodic line: the sleeps of record reads per frame
 /// ([`READ_SLEEPS`]; each stalls its thread for a millisecond or more), and
 /// in diagnostics builds the direct reads that differed
-/// ([`DIRECT_DIFFERED`]). Said when there was any.
+/// ([`DIRECT_DIFFERED`]) and the layer's writes at records read direct
+/// ([`DIRECT_WRITTEN`]). Said when there was any; a debug line, so one of
+/// diagnostics builds (`larp_core::logging` caps the others at info).
 pub(crate) fn read_sleeps_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let sleeps = READ_SLEEPS.swap(0, Relaxed);
     #[cfg(feature = "diagnostics")]
-    let differed = DIRECT_DIFFERED.swap(0, Relaxed);
+    let (differed, written) = (DIRECT_DIFFERED.swap(0, Relaxed), DIRECT_WRITTEN.swap(0, Relaxed));
     #[cfg(not(feature = "diagnostics"))]
-    let differed = 0u64;
-    if sleeps + differed > 0 {
+    let (differed, written) = (0u64, 0u64);
+    if sleeps + differed + written > 0 {
         tracing::debug!(
-            "view records per frame: {:.2} sleeps of 1 ms in reads that waited for a write in their stripe ({sleeps} since              the last line, {} stripes); records of transient tables read with no stripe that the read by the stripe gave              other words for: {differed} (expected 0; counted in diagnostics builds with LARP_TABLE_DIRECT_READ)",
+            "view records per frame: {:.2} sleeps of 1 ms in reads that waited for a write in their stripe ({sleeps} since \
+             the last line, {} stripes); records of transient tables read with no stripe that the read by the stripe gave \
+             other words for: {differed} (expected 0; a write is counted only if it lands between the two reads, so 0 \
+             alone does not clear LARP_TABLE_DIRECT_READ); writes of the layer's at a record another thread read with \
+             no stripe in the 100 ms before: {written} (expected 0: the layer writes no record of a transient table in \
+             use; both counted in diagnostics builds with LARP_TABLE_DIRECT_READ)",
             sleeps as f64 / frames,
             stripes(),
         );
@@ -1361,7 +1437,9 @@ pub(crate) fn direct_read() -> bool {
         let on = larp_core::switch::on("LARP_TABLE_DIRECT_READ");
         if on {
             tracing::info!(
-                "LARP_TABLE_DIRECT_READ: the records of transient tables are read once an entry and with no stripe                  (the layer writes none of them)"
+                "LARP_TABLE_DIRECT_READ: the records of transient tables are read once an entry and with no stripe \
+                 (the layer writes none of them; a diagnostics build counts the writes that say otherwise in the line \
+                 \"view records per frame\")"
             );
         }
         on
@@ -1380,8 +1458,13 @@ pub(crate) fn direct_read() -> bool {
 pub(crate) fn direct_record(handle: u64) -> [u32; 8] {
     let words = read_words::<8>(handle);
     #[cfg(feature = "diagnostics")]
-    if read_record::<8>(handle) != words {
-        DIRECT_DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        // A write between the two reads shows here; one at any other time
+        // while the table is in use shows at the write ([`direct_seen`]).
+        if read_record::<8>(handle) != words {
+            DIRECT_DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        direct_seen::read(handle);
     }
     words
 }
