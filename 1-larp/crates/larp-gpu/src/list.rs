@@ -174,9 +174,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    let timed = probe::state_call();
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
-    probe::state_done(timed);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -218,7 +216,6 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
-    probe::host_call();
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
@@ -2386,37 +2383,6 @@ fn count_draw() {
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
-    probe_draw();
-    probe::draw_next();
-}
-
-/// Probe (not for release): a busy wait of `draw_ns=<n>` nanoseconds at
-/// every draw, read from the file `LARP_PROBE_FILE` names, to learn how
-/// much recording-thread time becomes frame time.
-fn probe_draw() {
-    static NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    thread_local! { static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-    let seen = SEEN.with(|n| {
-        let v = n.get().wrapping_add(1);
-        n.set(v);
-        v
-    });
-    if seen & 0x3FFF == 0 {
-        static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        if let Some(file) = FILE.get_or_init(|| std::env::var("LARP_PROBE_FILE").ok()) {
-            let text = std::fs::read_to_string(file).unwrap_or_default();
-            let ns = text.split_whitespace().find_map(|w| w.strip_prefix("draw_ns=")?.parse().ok()).unwrap_or(0);
-            NS.store(ns, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    let ns = NS.load(std::sync::atomic::Ordering::Relaxed);
-    if ns != 0 {
-        let started = std::time::Instant::now();
-        let wait = std::time::Duration::from_nanos(ns);
-        while started.elapsed() < wait {
-            std::hint::spin_loop();
-        }
-    }
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2490,7 +2456,6 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    probe::draw_next();
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3259,104 +3224,5 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
-    }
-}
-
-/// Probe (not for release): per recording thread, how many draw-class
-/// calls it records, the time inside them, the other state calls and the
-/// list calls that are neither (copies, barriers, clears...), said every
-/// ten seconds.
-mod probe {
-    use std::cell::Cell;
-    use std::sync::Mutex;
-    use std::time::Instant;
-
-    #[derive(Default, Clone, Copy)]
-    struct Sum {
-        draws: u64,
-        draw_ns: u64,
-        state_calls: u64,
-        host_calls: u64,
-    }
-
-    thread_local! {
-        static NEXT: Cell<bool> = const { Cell::new(false) };
-        static MINE: Cell<Sum> = const { Cell::new(Sum { draws: 0, draw_ns: 0, state_calls: 0, host_calls: 0 }) };
-    }
-    static ALL: Mutex<Vec<(u32, Sum)>> = Mutex::new(Vec::new());
-    static SAID: Mutex<Option<Instant>> = Mutex::new(None);
-
-    pub(super) fn draw_next() {
-        NEXT.with(|n| n.set(true));
-    }
-
-    pub(super) fn host_call() {
-        MINE.with(|m| {
-            let mut v = m.get();
-            v.host_calls += 1;
-            m.set(v);
-        });
-    }
-
-    pub(super) fn state_call() -> Option<Instant> {
-        MINE.with(|m| {
-            let mut v = m.get();
-            v.state_calls += 1;
-            m.set(v);
-        });
-        NEXT.with(|n| n.replace(false)).then(Instant::now)
-    }
-
-    pub(super) fn state_done(timed: Option<Instant>) {
-        let Some(started) = timed else { return };
-        let ns = started.elapsed().as_nanos() as u64;
-        let flush = MINE.with(|m| {
-            let mut v = m.get();
-            v.draws += 1;
-            v.draw_ns += ns;
-            m.set(v);
-            (v.draws & 0x3FF == 0).then_some(v)
-        });
-        let Some(sum) = flush else { return };
-        MINE.with(|m| m.set(Sum::default()));
-        // SAFETY: a plain system call.
-        let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-        match all.iter_mut().find(|(t, _)| *t == id) {
-            Some((_, a)) => {
-                a.draws += sum.draws;
-                a.draw_ns += sum.draw_ns;
-                a.state_calls += sum.state_calls;
-                a.host_calls += sum.host_calls;
-            }
-            None => all.push((id, sum)),
-        }
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        let last = *said.get_or_insert(now);
-        if now.duration_since(last).as_secs() < 10 {
-            return;
-        }
-        *said = Some(now);
-        let secs = now.duration_since(last).as_secs_f64();
-        let mut rows = std::mem::take(&mut *all);
-        drop(all);
-        rows.sort_by_key(|(_, a)| std::cmp::Reverse(a.draw_ns));
-        let total: u64 = rows.iter().map(|(_, a)| a.draws).sum();
-        let text: Vec<String> = rows
-            .iter()
-            .take(12)
-            .map(|(t, a)| {
-                format!(
-                    "t{t}: {:.0} draws/s, {:.1} ms/s in them, {:.0} ns each, {:.2} setters and {:.2} other list calls per draw",
-                    a.draws as f64 / secs,
-                    a.draw_ns as f64 / 1e6 / secs,
-                    a.draw_ns as f64 / a.draws.max(1) as f64,
-                    (a.state_calls.saturating_sub(a.draws)) as f64 / a.draws.max(1) as f64,
-                    (a.host_calls.saturating_sub(a.state_calls)) as f64 / a.draws.max(1) as f64,
-                )
-            })
-            .collect();
-        tracing::info!("record probe over {secs:.1} s, {:.0} draws/s on {} threads: {}", total as f64 / secs, rows.len(), text.join(" | "));
     }
 }
