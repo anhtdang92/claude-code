@@ -5738,6 +5738,13 @@ impl State {
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
+        // A transient table's records are read once an entry and with no
+        // stripe (`LARP_TABLE_DIRECT_READ`; the layer writes none of them,
+        // `crate::descriptor::direct_record`): the words of entry `k`'s,
+        // for what reads the record after. None otherwise: each reader
+        // reads the record itself, by its stripe, as before.
+        let direct = matches!(described, Described::Transient(_)) && crate::descriptor::direct_read();
+        let read = |k: u32| if direct { title(k).map(|_| crate::descriptor::direct_record(handle(k))) } else { None };
         if !stands {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -5792,8 +5799,13 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
-                // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let words = read(k);
+                let record = match &words {
+                    // (The same 32 bytes, as the read below gives them.)
+                    Some(w) => Some(std::array::from_fn(|j| u64::from(w[2 * j]) | u64::from(w[2 * j + 1]) << 32)),
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    None => title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }),
+                };
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -5831,14 +5843,23 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let words = words.as_ref();
+                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k), words)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
-                    }
+                    None => self.list_entry(
+                        list,
+                        title(k),
+                        host,
+                        heap_key,
+                        staged_here,
+                        (handle(k), words),
+                        entry_kind(e),
+                        reads.has(k),
+                        kept,
+                    )?,
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
@@ -5883,8 +5904,9 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
-                let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                let words = read(k);
+                let at = (handle(k), words.as_ref());
+                let entry = self.list_entry(list, title(k), host, heap_key, staged_here, at, entry_kind(*e), reads.has(k), kept);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -5941,7 +5963,9 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            let words = read(k);
+            let at = (handle(k), words.as_ref());
+            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], at, entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -5992,9 +6016,9 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, None)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, (handle, None), entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -6035,20 +6059,21 @@ impl State {
     /// ([`Seen`]), or `readable` gave a steady answer. The view is the one
     /// the record names, found with nothing taken or made: a staged view at
     /// the slot the record gives with one load (`stage::quick`), else the
-    /// record's own view. `title`: as for [`State::list_entry`].
+    /// record's own view. `title` and the record's words beside `handle`:
+    /// as for [`State::list_entry`].
     fn read_entry(
         &mut self,
         list: &HostList,
         title: Option<u32>,
         word: u32,
-        handle: u64,
+        (handle, words): (u64, Option<&[u32; 8]>),
         kind: ResourceType,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        if let Some(r) = record_at(handle, words)
             && let Some(q) = stage::quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
@@ -6073,7 +6098,7 @@ impl State {
                 };
             }
         }
-        match crate::descriptor::view(handle) {
+        match view_at(handle, words) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
@@ -6172,6 +6197,10 @@ impl State {
     /// (`crate::descriptor::stage::quick`). Otherwise the view is taken
     /// (found, or made now; nothing is held for it, [`State::live`]) and
     /// made readable.
+    ///
+    /// Beside `handle`, the record's words where the caller read them
+    /// already (a transient table's, [`record_at`]): the record is then not
+    /// read here.
     #[allow(clippy::too_many_arguments)]
     fn list_entry(
         &mut self,
@@ -6180,7 +6209,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
-        handle: u64,
+        (handle, words): (u64, Option<&[u32; 8]>),
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -6212,7 +6241,7 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = record_at(handle, words);
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6314,7 +6343,7 @@ impl State {
                 Got::Gone => None,
             },
             _ => {
-                let view = crate::descriptor::view(handle);
+                let view = view_at(handle, words);
                 if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
@@ -7420,6 +7449,25 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
+/// The record at `handle` as `crate::descriptor::staged_record` gives it:
+/// from `words`, the record's words where the caller read them already (a
+/// transient table's, `crate::descriptor::direct_record`), else read now.
+fn record_at(handle: u64, words: Option<&[u32; 8]>) -> Option<crate::descriptor::Record> {
+    match words {
+        Some(words) => crate::descriptor::record_of(words),
+        None => crate::descriptor::staged_record(handle),
+    }
+}
+
+/// The view the record at `handle` names (`crate::descriptor::view`): from
+/// `words` as [`record_at`].
+fn view_at(handle: u64, words: Option<&[u32; 8]>) -> Option<View> {
+    match words {
+        Some(words) => crate::descriptor::view_of(words),
+        None => crate::descriptor::view(handle),
+    }
+}
+
 /// The word of the table entry at `handle` if its record carries bytes of
 /// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
 /// the heap view (`larp_shader::emit::BYTES_IN_HEAP`), and the list's
@@ -7429,8 +7477,8 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
+fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64, words: Option<&[u32; 8]>) -> Option<u32> {
+    let r = record_at(handle, words)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;

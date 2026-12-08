@@ -1204,17 +1204,48 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
+///
+/// A reader shares a stripe with the writers of every slot the stripe's
+/// number in [`stripes`] apart: with 64 stripes any write among every 64th
+/// slot of every heap made a reader read again, and one whose writer was
+/// taken off its processor made it sleep ([`READ_SPINS`]); with 4096 that
+/// is one slot in 4096.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// The stripes at most (512 KiB of them), and without `LARP_RECORD_STRIPES`.
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+
+/// The stripes in use: `LARP_RECORD_STRIPES=<n>`, a power of two from 64
+/// (as before) to [`STRIPES`], which it is when unset. Read once, at the
+/// first record read or written: writers and readers must agree on it.
+fn stripes() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let said = std::env::var("LARP_RECORD_STRIPES").ok();
+        let n = stripes_said(said.as_deref());
+        if said.as_deref().is_some_and(|s| !s.trim().is_empty()) && said.as_deref().and_then(|s| s.trim().parse().ok()) != Some(n) {
+            tracing::warn!("LARP_RECORD_STRIPES: {said:?} is no power of two from 64 to {STRIPES}; {n} stripes are used");
+        }
+        n
+    });
+    *N
+}
+
+/// The stripes `LARP_RECORD_STRIPES` set to `said` asks for ([`stripes`]):
+/// [`STRIPES`] for anything but a power of two from 64 to [`STRIPES`].
+fn stripes_said(said: Option<&str>) -> usize {
+    match said.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) if n.is_power_of_two() && (64..=STRIPES).contains(&n) => n,
+        _ => STRIPES,
+    }
+}
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[(handle >> 5) as usize & (stripes() - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1286,9 +1317,73 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             spins_left -= 1;
             spin_loop();
         } else {
+            READ_SLEEPS.fetch_add(1, Ordering::Relaxed);
             sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+/// Since the last line ([`read_sleeps_line`]): the 1 ms sleeps of
+/// [`read_record`], each a read whose stripe had a write under way for
+/// [`READ_SPINS`] spins (a writer taken off its processor), on whatever
+/// thread read (the recording threads at their binds, mostly).
+static READ_SLEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostics, since the last line: records of transient tables read with
+/// no stripe ([`direct_record`]) that the read by the stripe gave other
+/// words for.
+#[cfg(feature = "diagnostics")]
+static DIRECT_DIFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The periodic line: the sleeps of record reads per frame
+/// ([`READ_SLEEPS`]; each stalls its thread for a millisecond or more), and
+/// in diagnostics builds the direct reads that differed
+/// ([`DIRECT_DIFFERED`]). Said when there was any.
+pub(crate) fn read_sleeps_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sleeps = READ_SLEEPS.swap(0, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let differed = DIRECT_DIFFERED.swap(0, Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let differed = 0u64;
+    if sleeps + differed > 0 {
+        tracing::debug!(
+            "view records per frame: {:.2} sleeps of 1 ms in reads that waited for a write in their stripe ({sleeps} since              the last line, {} stripes); records of transient tables read with no stripe that the read by the stripe gave              other words for: {differed} (expected 0; counted in diagnostics builds with LARP_TABLE_DIRECT_READ)",
+            sleeps as f64 / frames,
+            stripes(),
+        );
+    }
+}
+
+/// Whether the lists of transient tables read each record once and with no
+/// stripe (`LARP_TABLE_DIRECT_READ`, off unless set on): [`direct_record`].
+pub(crate) fn direct_read() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = larp_core::switch::on("LARP_TABLE_DIRECT_READ");
+        if on {
+            tracing::info!(
+                "LARP_TABLE_DIRECT_READ: the records of transient tables are read once an entry and with no stripe                  (the layer writes none of them)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The whole record at `handle`, an entry of a transient table in a view
+/// heap (32 bytes), read with no stripe: the layer writes no record there
+/// (its writes are at the slots the title's creates, copies and frees name,
+/// [`writing`]; a transient table is the title's fill's alone, which
+/// `crate::draw`'s lists rest on already), so there is no write of the
+/// layer's to meet half done, and against the title's own stores the read
+/// is [`read_words`]'s as [`read_record`]'s is. [`record_of`] and
+/// [`view_of`] say what the words name.
+pub(crate) fn direct_record(handle: u64) -> [u32; 8] {
+    let words = read_words::<8>(handle);
+    #[cfg(feature = "diagnostics")]
+    if read_record::<8>(handle) != words {
+        DIRECT_DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    words
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
@@ -1480,6 +1575,15 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// [`view`] of a record whose words were read already ([`direct_record`]).
+pub(crate) fn view_of(words: &[u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = *words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -1508,7 +1612,12 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    record_of(&read_record::<8>(handle))
+}
+
+/// [`staged_record`] of a record whose words were read already.
+pub(crate) fn record_of(words: &[u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = *words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
