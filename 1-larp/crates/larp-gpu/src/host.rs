@@ -3441,7 +3441,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<Pipelines>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -4966,6 +4966,91 @@ impl Deferred {
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
 pub(crate) const KEEP_BYTES: usize = 256 << 10;
+
+/// Whether a list notes a host pipeline it binds by the host object's
+/// address, taking the name at its first sight of the object only
+/// (`LARP_PIPELINE_NOTE_FAST`, on unless `0`; [`Pipelines`]).
+fn pipeline_note_fast() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::on_by_default("LARP_PIPELINE_NOTE_FAST"));
+    *ON
+}
+
+/// The pipelines a list binds, for reports ([`HostList::pipeline_names`]),
+/// since its reset. A host pipeline is known by the address of its host
+/// object, which the list keeps alive until its reset (`HostList::keep`:
+/// no other object is at the address meanwhile): at the first sight of one
+/// its name is held as it is shared, neither compared nor copied, and the
+/// names are put in order when a report asks. Those noted by a text
+/// ([`Pipelines::named`]) are looked up and copied.
+#[derive(Default)]
+struct Pipelines {
+    seen: FastSet<usize>,
+    first: Vec<std::sync::Arc<str>>,
+    texts: std::collections::BTreeSet<String>,
+}
+
+impl Pipelines {
+    fn bound(&mut self, pso: usize, name: &std::sync::Arc<str>) {
+        if self.seen.insert(pso) {
+            self.first.push(name.clone());
+        }
+    }
+
+    fn named(&mut self, name: &str) {
+        if !self.texts.contains(name) {
+            self.texts.insert(name.to_owned());
+        }
+    }
+
+    /// Emptied, with its room kept for the list's next recording.
+    fn clear(&mut self) {
+        self.seen.clear();
+        self.first.clear();
+        self.texts.clear();
+    }
+
+    /// Every name once, in order.
+    fn names(&self) -> std::collections::BTreeSet<String> {
+        let mut names = self.texts.clone();
+        for name in &self.first {
+            if !names.contains(&**name) {
+                names.insert(name.as_ref().to_owned());
+            }
+        }
+        names
+    }
+}
+
+#[cfg(test)]
+mod pipelines_tests {
+    use super::Pipelines;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_host_pipeline_is_named_at_its_first_sight_and_the_names_come_in_order() {
+        let (b, a): (Arc<str>, Arc<str>) = ("b".into(), "a".into());
+        let mut pipelines = Pipelines::default();
+        pipelines.bound(0x10, &b);
+        pipelines.bound(0x20, &a);
+        pipelines.bound(0x10, &b);
+        // Another host object of the same shaders: named once.
+        pipelines.bound(0x30, &a);
+        pipelines.named("[layer]");
+        pipelines.named("[layer]");
+        assert_eq!(pipelines.first.len(), 3);
+        // (The list's hold of the name, not a copy of it.)
+        assert_eq!(Arc::strong_count(&b), 2);
+        let names: Vec<String> = pipelines.names().into_iter().collect();
+        assert_eq!(names, ["[layer]", "a", "b"]);
+        pipelines.clear();
+        assert!(pipelines.names().is_empty());
+        assert_eq!(Arc::strong_count(&b), 1);
+        // After the list's reset the object at an address is seen anew.
+        pipelines.bound(0x10, &a);
+        assert_eq!(pipelines.names().into_iter().collect::<Vec<_>>(), ["a"]);
+    }
+}
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -6638,7 +6723,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -11409,7 +11494,7 @@ impl Host {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipeline_names();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -11480,7 +11565,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -11489,7 +11574,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipeline_names())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -11498,7 +11583,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -11688,7 +11773,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipeline_names();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -12591,12 +12676,28 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds, by its name: work of the layer's
+    /// own, named by a fixed text.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).named(name);
+    }
+
+    /// Notes a host pipeline the list binds: `pso`, the address of the host
+    /// object, and its name. The name is taken at the list's first sight of
+    /// the object only ([`Pipelines`]; `LARP_PIPELINE_NOTE_FAST=0`: looked
+    /// up and copied by its text at every change of pipeline, as before).
+    pub(crate) fn used_host_pipeline(&self, pso: usize, name: &std::sync::Arc<str>) {
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        if pipeline_note_fast() {
+            pipelines.bound(pso, name);
+        } else {
+            pipelines.named(name);
         }
+    }
+
+    /// The names of the pipelines the list binds, each once, in order.
+    fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).names()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -14027,7 +14128,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]

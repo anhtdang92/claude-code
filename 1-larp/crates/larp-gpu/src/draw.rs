@@ -502,6 +502,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The draws, dispatches and constant views read in place that the
+    /// shared counts do not have yet ([`ListCounts`]).
+    counts: ListCounts,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -816,6 +819,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.counts.out();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -1476,6 +1480,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    counts: &mut ListCounts,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1492,7 +1497,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            counts.in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -1597,6 +1602,85 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a list counts its draws, its dispatches and its tables' constant
+/// views read in place in its own state ([`ListCounts`]), added to the counts
+/// every thread shares when the list is closed (`LARP_LOCAL_DRAW_COUNTS`,
+/// on unless `0`). Off, each is added to the shared count where it is
+/// recorded: every recording thread writes the one cache line at every draw.
+fn local_counts() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::on_by_default("LARP_LOCAL_DRAW_COUNTS"));
+    *ON
+}
+
+/// What a list recorded since its counts last went to the shared ones
+/// ([`ListCounts::out`]: [`DRAWN`], [`DISPATCHED`] and
+/// `crate::host::CONSTANTS_IN_PLACE`), which only the frame lines, the
+/// telemetry and reports read: they go when the title closes the list
+/// (before its submission, so a frame's lists are in the frame's counts as
+/// before), and when its state is cleared or dropped.
+#[derive(Default)]
+struct ListCounts {
+    drawn: u64,
+    dispatched: u64,
+    in_place: u64,
+}
+
+impl ListCounts {
+    fn drew(&mut self) {
+        if local_counts() {
+            self.drawn += 1;
+        } else {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn dispatched(&mut self) {
+        if local_counts() {
+            self.dispatched += 1;
+        } else {
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn in_place(&mut self) {
+        if local_counts() {
+            self.in_place += 1;
+        } else {
+            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Adds the counts to the shared ones and zeroes them.
+    fn out(&mut self) {
+        let ListCounts { drawn, dispatched, in_place } = std::mem::take(self);
+        if drawn != 0 {
+            DRAWN.fetch_add(drawn, Ordering::Relaxed);
+        }
+        if dispatched != 0 {
+            DISPATCHED.fetch_add(dispatched, Ordering::Relaxed);
+        }
+        if in_place != 0 {
+            crate::host::CONSTANTS_IN_PLACE.fetch_add(in_place, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod counts_tests {
+    use super::{ListCounts, dispatched, drawn};
+
+    #[test]
+    fn a_lists_counts_go_out_once() {
+        let mut counts = ListCounts { drawn: 5, dispatched: 3, in_place: 0 };
+        let before = (drawn(), dispatched());
+        counts.out();
+        // (Other tests may count too: no less than this list's.)
+        assert!(drawn() - before.0 >= 5 && dispatched() - before.1 >= 3);
+        assert_eq!((counts.drawn, counts.dispatched, counts.in_place), (0, 0, 0));
+    }
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
@@ -2283,6 +2367,12 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// The title closed the list: what it counted goes to the shared counts
+    /// ([`ListCounts`]).
+    pub(crate) fn counts_out(&mut self) {
+        self.counts.out();
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -2348,6 +2438,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            counts,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2418,6 +2509,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        counts.out();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3320,7 +3412,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
+            list.used_host_pipeline(self.host_pipeline, &p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
@@ -4302,7 +4394,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.counts.dispatched();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5121,7 +5213,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.counts.drew();
                     true
                 }
                 Err(_) => false,
@@ -6185,7 +6277,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.counts, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -6506,7 +6598,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drew();
         }
         self.queried(list, ran);
         if !ran {
@@ -6806,7 +6898,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drew();
         }
         self.queried(list, ran);
         if !ran {
@@ -6922,9 +7014,15 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (The parts' signature is asked for by a dispatch in parts only.)
+        let borrow = indirect_borrow();
+        let parts = based.filter(|_| exempt.is_none()).and_then(|based| {
+            host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).map(|signature| (based, signature))
+        });
+        // `LARP_INDIRECT_BORROW=0`: a hold on each signature for the
+        // execution, the parts' one asked for by every execution, as before.
+        let _held = (!borrow)
+            .then(|| (signature.clone(), host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).cloned()));
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6943,10 +7041,16 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
+            // (The host copy is `args`'s, which lives to the end of the
+            // execution, and the list holds the copy: no hold of the
+            // buffer's own is taken for it, unless `LARP_INDIRECT_BORROW=0`.)
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+                    .map(|(buffer, at)| (std::borrow::Cow::Owned(buffer), at))
+            } else if borrow {
+                Some((std::borrow::Cow::Borrowed(&args.buffer), offset))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((std::borrow::Cow::Owned(args.buffer.clone()), offset))
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -6959,7 +7063,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (&*bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -6999,7 +7103,7 @@ impl State {
                 host: if parts.is_some() {
                     Err("clamped into the scratch buffer in parts: not read".to_owned())
                 } else {
-                    Ok((bounded.clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
+                    Ok(((*bounded).clone(), at, format!("copy {} {}", args.id(), args.placement()), len))
                 },
             }),
         );
@@ -7016,15 +7120,15 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(*signature, 1, &*bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    &*bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -7038,9 +7142,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.counts.dispatched();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drew();
         }
         true
     }
@@ -7132,32 +7236,44 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
+/// Whether an indirect execution takes no hold of its own on what the list
+/// or the process keeps for it anyway, the arguments' host buffer and the
+/// command signatures (`LARP_INDIRECT_BORROW`, on unless `0`): off, each
+/// execution takes and gives back a reference of the buffer and of two
+/// signatures, as before.
+fn indirect_borrow() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| larp_core::switch::on_by_default("LARP_INDIRECT_BORROW"));
+    *ON
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+/// once and never released: lent for the life of the process, with no
+/// reference taken by an ask.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    type Made = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|&(_, s)| s));
     if mine.is_some() {
         return mine;
     }
     let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
     Some(signature)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -7185,7 +7301,10 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     let signature = signature?;
     #[cfg(feature = "diagnostics")]
     crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
+    // One for each kind and stride asked for, kept while the process runs
+    // (as the shared list kept them before).
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature));
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 
