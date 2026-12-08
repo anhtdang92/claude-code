@@ -1071,7 +1071,7 @@ pub fn landed(into: Destination, ok: bool) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
+    let (id, d, shape, hosted, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
@@ -1082,7 +1082,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            (id, d, shape, new, origin)
+            (id, d, shape, hosted, new, origin)
         }
     };
     if d.misplaced {
@@ -1107,6 +1107,13 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    // The texture of an upload about to be queued is made here, on the
+    // storage worker, not by the drain of the next submission on the submit
+    // thread (`Host::mips_send`, which makes it for every op it takes): once,
+    // in the same state, whoever asks first.
+    if d.upload.is_some() && premake() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1125,6 +1132,14 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// `LARP_MIP_PREMAKE` (on by default, read once; `0` turns it off): a mip
+/// handle's texture is made by the storage worker that detiles its first
+/// upload ([`landed`]), not by the drain that sends the upload.
+fn premake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_MIP_PREMAKE"))
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
