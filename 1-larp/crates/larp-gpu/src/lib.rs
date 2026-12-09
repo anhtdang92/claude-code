@@ -90,6 +90,7 @@ mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
+pub mod longframe;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

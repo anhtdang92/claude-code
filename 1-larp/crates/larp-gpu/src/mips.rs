@@ -1844,7 +1844,7 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
-fn kept_cap() -> Option<u64> {
+pub(crate) fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
@@ -2773,8 +2773,29 @@ const COUNTS: usize = 44;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
+/// The count of every build that a count here also adds to, if any: the
+/// long frame's line (`crate::longframe`).
+#[inline]
+fn long(i: usize) -> Option<crate::longframe::C> {
+    use crate::longframe::C;
+    Some(match i {
+        HANDED_WHOLE | HANDED_IN_PLACE | LOADED_HANDED => C::MipHanded,
+        GROWN | SHRUNK => C::MipChanged,
+        RELEASED | LOADED_RELEASED => C::MipReleased,
+        READS => C::MipReads,
+        READ_BYTES => C::MipReadBytes,
+        DETILED_BYTES | LOADED_BYTES => C::MipDetiledBytes,
+        CARD_BYTES => C::MipCardBytes,
+        WAIT_US => C::MipCardWaitUs,
+        _ => return None,
+    })
+}
+
 #[inline]
 fn add(i: usize, n: u64) {
+    if let Some(c) = long(i) {
+        crate::longframe::add(c, n);
+    }
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]

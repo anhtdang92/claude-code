@@ -1403,6 +1403,11 @@ mod direct_seen {
     }
 }
 
+/// [`READ_SLEEPS`] now, for the long frame's line (`crate::longframe`).
+pub(crate) fn read_sleeps() -> u64 {
+    READ_SLEEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The periodic line: the sleeps of record reads per frame
 /// ([`READ_SLEEPS`]; each stalls its thread for a millisecond or more), and
 /// in diagnostics builds the direct reads that differed

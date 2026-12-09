@@ -1961,6 +1961,22 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// For the long frame's line (`crate::longframe`), as they stand: the
+/// microseconds preparing submissions and waiting for the GPU
+/// ([`SUBMISSION_US`]), the copies' microseconds and bytes ([`PREPARING`]),
+/// the copying back's ([`COPY_BACK`]), and the submissions started.
+pub(crate) fn stage_counters() -> [u64; 7] {
+    [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        PREPARING[1].load(Ordering::Relaxed),
+        COPY_BACK[0].load(Ordering::Relaxed),
+        COPY_BACK[1].load(Ordering::Relaxed),
+        STARTED.load(Ordering::Relaxed),
+    ]
+}
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued on either
 /// host queue; how much of that while the thread that holds the submission
@@ -14821,6 +14837,8 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The long frames' lines (`crate::longframe`).
+    long: crate::longframe::Frames,
 }
 
 impl Meter {
@@ -14837,6 +14855,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            long: crate::longframe::Frames::new(),
         }
     }
 
@@ -14852,6 +14871,7 @@ impl Meter {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
             steps.sort_unstable();
+            self.long.summary(&times);
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
@@ -14881,9 +14901,9 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
-        }
+        let interval = self.presented.replace(now).map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        self.intervals.extend(interval);
+        self.long.frame(now, interval);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
@@ -14917,6 +14937,7 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
+        self.long.taken();
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;

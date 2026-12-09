@@ -539,9 +539,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
+        crate::longframe::add(crate::longframe::C::TilesUnmapped, unmaps.len() as u64);
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
+        crate::longframe::add(crate::longframe::C::TilesMapped, maps.len() as u64);
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
     if geometry {
@@ -550,6 +552,16 @@ pub(crate) fn send(host: &crate::host::Host) {
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
+    }
+}
+
+/// For the pacing settings' line (`crate::longframe`): whether the reserved buffers are in
+/// use, as the device was found ([`tier`], which reads `LARP_RT_WHOLE`).
+pub(crate) fn whole_said() -> String {
+    match TIER.load(Ordering::Relaxed) {
+        tier if tier < 0 => "the device's tiled resources not asked yet".to_owned(),
+        0 => "no reserved buffers: made whole".to_owned(),
+        tier => format!("reserved buffers in use, tiled resources tier {tier}"),
     }
 }
 
