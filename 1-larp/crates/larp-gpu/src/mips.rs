@@ -433,19 +433,35 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// Whether the bytes are pages of the system's ([`Memory::zeroed`]), not
+    /// a box: what frees them.
+    pages: bool,
 }
 
-// SAFETY: plain heap memory, written by the storage workers through their
+// SAFETY: plain memory (a box, or pages of its own), written by the storage workers through their
 // requests' destinations (each request its own bytes) and read by the
 // detiling once every byte has landed.
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
+    /// `len` zeroed bytes. Of [`LAZY_FROM`] bytes or more, with
+    /// [`read_lazy`]: pages of the system's, committed and not touched, so
+    /// each is zero from its first touch, which is the write of the storage
+    /// worker that fills it, and a byte no request writes reads zero as in
+    /// a box. A box otherwise, and where the system gives no pages.
     fn zeroed(len: usize) -> Arc<Memory> {
+        if len >= LAZY_FROM && read_lazy() {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            // SAFETY: asks the system for new pages anywhere; names no
+            // memory of ours.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+            if !at.is_null() {
+                return Arc::new(Memory { at, len, pages: true });
+            }
+        }
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, pages: false })
     }
 
     /// The bytes, to read.
@@ -461,8 +477,63 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        if self.pages {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: the reservation `zeroed` made, from its base,
+            // released whole and only here.
+            let done = unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } != 0;
+            debug_assert!(done, "a transient buffer's pages at {:p} not released", self.at);
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+    }
+}
+
+/// The size from which a transient buffer's bytes are pages of the system's
+/// ([`Memory::zeroed`]): the system's allocation granularity, so none
+/// reserves more address space than it has bytes, rounded up to a page.
+const LAZY_FROM: usize = 64 << 10;
+
+/// `LARP_MIP_READ_LAZY` (on by default, read once; `0` turns it off): a
+/// transient buffer of [`LAZY_FROM`] bytes or more is not filled with zeros
+/// by [`read_into`] (on the title's render thread, under the lock); its pages
+/// are zero when first touched, by the storage workers.
+fn read_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_MIP_READ_LAZY"))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::{LAZY_FROM, Memory};
+
+    #[test]
+    fn a_transient_buffers_bytes_are_zero_until_written_below_and_above_the_lazy_size() {
+        for len in [0, 1, 4096, LAZY_FROM - 1, LAZY_FROM, LAZY_FROM + 1, 3 * LAZY_FROM + 5, 8 << 20] {
+            let memory = Memory::zeroed(len);
+            assert_eq!(memory.len, len);
+            // The switch is on unless the environment turns it off.
+            assert!(memory.pages == (len >= LAZY_FROM) || !super::read_lazy(), "{len:#x}");
+            // SAFETY: no request writes these bytes.
+            assert!(unsafe { memory.bytes() }.iter().all(|&b| b == 0), "{len:#x}");
+            for i in 0..len {
+                // SAFETY: inside the allocation, which nothing else names.
+                unsafe { memory.at.add(i).write(i as u8 ^ 0x5a) };
+            }
+            // SAFETY: as above.
+            assert!(unsafe { memory.bytes() }.iter().enumerate().all(|(i, &b)| b == i as u8 ^ 0x5a), "{len:#x}");
+            // A second holder, as a request's: freed with the last.
+            let hold = memory.clone();
+            drop(memory);
+            // SAFETY: as above.
+            assert_eq!(unsafe { hold.bytes() }.len(), len);
+            drop(hold);
+        }
+        // Freed pages come back zero, not with what was written.
+        let again = Memory::zeroed(8 << 20);
+        // SAFETY: as above.
+        assert!(unsafe { again.bytes() }.iter().all(|&b| b == 0));
     }
 }
 
