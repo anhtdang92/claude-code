@@ -445,13 +445,27 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes. Of [`LAZY_FROM`] bytes or more, with
-    /// [`read_lazy`]: pages of the system's, committed and not touched, so
-    /// each is zero from its first touch, which is the write of the storage
-    /// worker that fills it, and a byte no request writes reads zero as in
-    /// a box. A box otherwise, and where the system gives no pages.
+    /// `len` zeroed bytes: lazily ([`Memory::made`]) with [`read_lazy`].
     fn zeroed(len: usize) -> Arc<Memory> {
-        if len >= LAZY_FROM && read_lazy() {
+        Memory::made(len, read_lazy())
+    }
+
+    /// `len` zeroed bytes. Of [`LAZY_FROM`] bytes or more, with `lazy`:
+    /// pages of the system's, committed and not touched, so each is zero
+    /// from its first touch, which is the write of the storage worker that
+    /// fills it, and a byte no request writes reads zero as in a box. A box
+    /// otherwise, and where the system gives no pages.
+    ///
+    /// The pages are where the system puts them, with no hint as the
+    /// allocator's blocks have (2 TiB up), so in a process whose addresses
+    /// start low a buffer may lie, while it lives, in the range the title's
+    /// own reservations are held to (4 GiB to 2^40): the exposure the
+    /// allocator's fallback has, for memory that lives as long as a read.
+    /// And they are not the global allocator's, so a diagnostics build's
+    /// counts of our own memory and big blocks (`crate::copystat`) do not
+    /// have them.
+    fn made(len: usize, lazy: bool) -> Arc<Memory> {
+        if lazy && len >= LAZY_FROM {
             use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
             // SAFETY: asks the system for new pages anywhere; names no
             // memory of ours.
@@ -482,6 +496,17 @@ impl Drop for Memory {
             // SAFETY: the reservation `zeroed` made, from its base,
             // released whole and only here.
             let done = unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) } != 0;
+            if !done {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                let (at, len) = (self.at, self.len);
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        "mip read buffers: the pages of one at {at:p} ({len} bytes) were not released \
+                         ({}); said once",
+                        std::io::Error::last_os_error()
+                    );
+                });
+            }
             debug_assert!(done, "a transient buffer's pages at {:p} not released", self.at);
             return;
         }
@@ -490,18 +515,28 @@ impl Drop for Memory {
     }
 }
 
-/// The size from which a transient buffer's bytes are pages of the system's
-/// ([`Memory::zeroed`]): the system's allocation granularity, so none
-/// reserves more address space than it has bytes, rounded up to a page.
-const LAZY_FROM: usize = 64 << 10;
+/// The size from which a transient buffer's bytes may be pages of the
+/// system's ([`Memory::made`]): 1 MiB. Pages cost a call into the system to
+/// take them (on the title's render thread, under the lock), a fault at
+/// each page's first touch (on the storage worker) and a call to release
+/// them, which interrupts the process's other processors to drop the
+/// mapping; the fill they save is of memory the allocator mostly gives
+/// again warm, tens of microseconds for a megabyte. Only from a size where
+/// the fill is long against the two calls is there something to gain. A
+/// reservation is rounded up to the system's allocation granularity
+/// (64 KiB), so a buffer reserves less than 64 KiB of address space past
+/// its bytes: under a sixteenth of them from this size.
+const LAZY_FROM: usize = 1 << 20;
 
-/// `LARP_MIP_READ_LAZY` (on by default, read once; `0` turns it off): a
+/// `LARP_MIP_READ_LAZY` (off by default, read once; `1` turns it on): a
 /// transient buffer of [`LAZY_FROM`] bytes or more is not filled with zeros
 /// by [`read_into`] (on the title's render thread, under the lock); its pages
-/// are zero when first touched, by the storage workers.
+/// are zero when first touched, by the storage workers. Off until a driving
+/// run with it on and off shows the long frames shorter: what the fill
+/// costs there against the system calls and page faults is not measured.
 fn read_lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on_by_default("LARP_MIP_READ_LAZY"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_MIP_READ_LAZY"))
 }
 
 #[cfg(test)]
@@ -510,11 +545,26 @@ mod memory_tests {
 
     #[test]
     fn a_transient_buffers_bytes_are_zero_until_written_below_and_above_the_lazy_size() {
-        for len in [0, 1, 4096, LAZY_FROM - 1, LAZY_FROM, LAZY_FROM + 1, 3 * LAZY_FROM + 5, 8 << 20] {
-            let memory = Memory::zeroed(len);
+        for lazy in [false, true] {
+            for len in [0, 1, 4096, 64 << 10, LAZY_FROM - 1, LAZY_FROM, LAZY_FROM + 1, 3 * LAZY_FROM + 5, 8 << 20] {
+                written_and_freed(len, lazy);
+            }
+        }
+        // Freed pages come back zero, not with what was written.
+        let again = Memory::made(8 << 20, true);
+        assert!(again.pages);
+        // SAFETY: no request writes these bytes.
+        assert!(unsafe { again.bytes() }.iter().all(|&b| b == 0));
+        // As the switch says: pages only with it, a box for a small buffer either way.
+        assert_eq!(Memory::zeroed(LAZY_FROM).pages, super::read_lazy());
+        assert!(!Memory::zeroed(LAZY_FROM - 1).pages);
+    }
+
+    fn written_and_freed(len: usize, lazy: bool) {
+        {
+            let memory = Memory::made(len, lazy);
             assert_eq!(memory.len, len);
-            // The switch is on unless the environment turns it off.
-            assert!(memory.pages == (len >= LAZY_FROM) || !super::read_lazy(), "{len:#x}");
+            assert_eq!(memory.pages, lazy && len >= LAZY_FROM, "{len:#x}");
             // SAFETY: no request writes these bytes.
             assert!(unsafe { memory.bytes() }.iter().all(|&b| b == 0), "{len:#x}");
             for i in 0..len {
@@ -530,10 +580,6 @@ mod memory_tests {
             assert_eq!(unsafe { hold.bytes() }.len(), len);
             drop(hold);
         }
-        // Freed pages come back zero, not with what was written.
-        let again = Memory::zeroed(8 << 20);
-        // SAFETY: as above.
-        assert!(unsafe { again.bytes() }.iter().all(|&b| b == 0));
     }
 }
 

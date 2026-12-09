@@ -8,17 +8,24 @@
 //! read at each present ([`Frames::frame`]), and a frame whose time from the
 //! present before is `LARP_LONG_FRAME_MS` or more (45 by default; `0` turns
 //! all of this off) is said in one info line with each count's share of
-//! that frame: at most [`LINES_A_SECOND`] lines a second, the others
-//! counted. Every report also says how many frames were over 33.4, 45 and
-//! 60 ms ([`Frames::summary`]), and the first present says the settings a
-//! pacing run goes by ([`start`]).
+//! that frame: at most [`LINES_A_SECOND`] lines a second and
+//! [`LINES_A_REPORT`] between two reports, the others counted. Every report
+//! also says how many frames were over 33.4, 45 and 60 ms
+//! ([`Frames::summary`]), and the first present says the settings a pacing
+//! run goes by ([`start`]).
 //!
 //! The cost is some tens of atomic loads a present and an atomic add at
 //! each counted event. Nothing is counted per draw: the events are a
 //! texture event, a storage request, a mip handle's change, a submission.
-//! A frame's share is what all threads did between its two presents.
+//! A frame's share is what all threads did between its two presents, and
+//! a time is counted when its work ends, not as it runs: a submission, a
+//! copy back, a feed or a drain that ends just after a present is whole in
+//! the next frame's share. The copies' time ("copies", `crate::host`'s
+//! `PREPARING`) is each parallel job's own time until the jobs' excess over
+//! the time they took together is taken off, so a present between the two
+//! says too much for that frame and too little for the next.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The counts kept here, since the start.
@@ -78,6 +85,11 @@ pub fn storage_request(bytes: u64) {
 
 /// The long-frame lines said in any one second at most.
 const LINES_A_SECOND: u32 = 4;
+
+/// The long-frame lines said between two reports at most: a scene whose
+/// every frame is long (a loading screen, a threshold under the median)
+/// says these and counts the rest.
+const LINES_A_REPORT: u64 = 20;
 
 /// `LARP_LONG_FRAME_MS`, in microseconds: `None` for `0` (nothing read or
 /// said), 45 ms when unset or not a number.
@@ -169,22 +181,24 @@ fn read() -> [u64; FIGURES] {
     v
 }
 
-/// A long frame's line: its time and each figure's share of it; `unsaid`
+/// A long frame's line: its time and each figure's share of it; `queued`
+/// host pipelines wait to be made and `making` are being made now; `unsaid`
 /// long frames had no line since the last one.
-fn line(us: u32, frame: u64, d: &[u64; FIGURES], making: u64, unsaid: u64) -> String {
+fn line(us: u32, frame: u64, d: &[u64; FIGURES], [queued, making]: [u64; 2], unsaid: u64) -> String {
     let ms = |i: usize| d[i] as f64 / 1e3;
     let mb = |i: usize| d[i] as f64 / 1e6;
     let c = |c: C| d[COUNTED + c as usize];
     let c_ms = |c: C| d[COUNTED + c as usize] as f64 / 1e3;
     let c_mb = |c: C| d[COUNTED + c as usize] as f64 / 1e6;
     format!(
-        "long frame: {:.1} ms (frame {frame}), {} draws, {} dropped, {} submissions; stages: preparing {:.1} ms (copies \
-         {:.1} ms {:.2} MB, {} heap passes {:.1} ms), on the GPU {:.1} ms, copying back {:.1} ms {:.2} MB; texture \
-         events {}, read by the texture thread {:.2} MB, by drains {:.2} MB in {:.1} ms, {} level copies; title \
-         textures fed {} with {:.2} MB in {:.1} ms; textures made by thread/drain/slot/worker {}/{}/{}/{}; mips: {} \
-         handed out, {} level changes, {} released, {} reads {:.2} MB, detiled {:.2} MB, copied on the card {:.2} MB, \
-         waited for the card {:.1} ms; storage requests {} with {:.2} MB; chunks mapped {}, unmapped {}; record read \
-         sleeps {}; pipelines being made {making}; long frames not said since the last line {unsaid}",
+        "long frame: {:.1} ms (frame {frame}), {} draws, {} dropped, {} submissions; pipelines queued and not made \
+         {queued}, being made now {making}; long frames not said since the last line {unsaid}\n  stages, each time in \
+         the frame its work ended in: preparing {:.1} ms (copies {:.1} ms {:.2} MB, {} heap passes {:.1} ms), on the \
+         GPU {:.1} ms, copying back {:.1} ms {:.2} MB\n  texture events {}, read by the texture thread {:.2} MB, by \
+         drains {:.2} MB in {:.1} ms, {} level copies; title textures fed {} with {:.2} MB in {:.1} ms; textures made \
+         by thread/drain/slot/worker {}/{}/{}/{}\n  mips: {} handed out, {} level changes, {} released, {} reads \
+         {:.2} MB, detiled {:.2} MB, copied on the card {:.2} MB, waited for the card {:.1} ms; storage requests {} \
+         with {:.2} MB; chunks mapped {}, unmapped {}; record read sleeps {}",
         f64::from(us) / 1e3,
         d[DRAWS],
         d[DROPPED],
@@ -256,14 +270,22 @@ impl Frames {
         let d: [u64; FIGURES] = std::array::from_fn(|i| figures[i].saturating_sub(self.last[i]));
         self.last = figures;
         let Some(us) = interval.filter(|&us| us >= long) else { return };
-        if !self.limit.allow(now) {
+        if !self.allow(now) {
             self.unsaid += 1;
             self.lines[1] += 1;
             return;
         }
         self.lines[0] += 1;
         let unsaid = std::mem::take(&mut self.unsaid);
-        tracing::info!("{}", line(us, crate::frame::current(), &d, crate::pipeline::making() as u64, unsaid));
+        let [_, _, making, queued] = crate::pipeline::host_counts();
+        tracing::info!("{}", line(us, crate::frame::current(), &d, [queued, making], unsaid));
+    }
+
+    /// Whether a long frame at `now` gets its line: fewer than
+    /// [`LINES_A_REPORT`] said since the last report, and the second's
+    /// limit.
+    fn allow(&mut self, now: Instant) -> bool {
+        self.lines[0] < LINES_A_REPORT && self.limit.allow(now)
     }
 
     /// The one-second lines took their counters: those count from 0 again.
@@ -277,6 +299,7 @@ impl Frames {
     /// the last report in ascending microseconds, how many were long.
     pub(crate) fn summary(&mut self, sorted: &[u32]) {
         let Some(long) = threshold() else { return };
+        whole_found();
         let [said, unsaid] = std::mem::take(&mut self.lines);
         if sorted.is_empty() {
             return;
@@ -285,7 +308,7 @@ impl Frames {
         tracing::info!(
             "long frames over {} frames: {} over 33.4 ms, {} over 45 ms, {} over 60 ms; median {:.1} ms, 99th percentile \
              {:.1}; long frame lines (frames of {:.1} ms or more, LARP_LONG_FRAME_MS): {said} said, {unsaid} not said \
-             (no more than {LINES_A_SECOND} a second)",
+             (no more than {LINES_A_SECOND} a second, {LINES_A_REPORT} between two of these lines)",
             sorted.len(),
             over(sorted, 33_400),
             over(sorted, 45_000),
@@ -310,12 +333,40 @@ fn priority_name(class: u32) -> &'static str {
     }
 }
 
+/// Whether a line has said what `LARP_RT_WHOLE` came to
+/// (`crate::sparse::whole_said`): the device's tiled resources are asked
+/// at the first reserved buffer, which may come after the first present.
+static WHOLE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Says, once and at a report, what `LARP_RT_WHOLE` came to where the first
+/// present's line ([`start`]) could not: the device not asked by then.
+fn whole_found() {
+    if WHOLE_SAID.load(Relaxed) {
+        return;
+    }
+    let Some(found) = crate::sparse::whole_said() else { return };
+    if !WHOLE_SAID.swap(true, Relaxed) {
+        tracing::info!("pacing settings, LARP_RT_WHOLE as the device was found since the first present: {found}");
+    }
+}
+
+/// A variable as the environment has it, for [`start`]'s line.
+fn as_set(value: Result<String, std::env::VarError>) -> String {
+    match value {
+        Ok(value) => format!("{:?}", value.trim()),
+        Err(std::env::VarError::NotPresent) => "not set in the environment".to_owned(),
+        Err(std::env::VarError::NotUnicode(value)) => format!("{value:?} (not Unicode)"),
+    }
+}
+
 /// Said once, at the first present: the settings a pacing run goes by, so
-/// its log shows what it ran with.
+/// its log shows what it ran with. The variables are as the environment
+/// has them: a setting may also come from the settings file (the frame
+/// rate's cap does), which this does not read.
 fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let said = |name: &str| std::env::var(name).map_or("not set".to_owned(), |v| format!("{:?}", v.trim()));
+        let said = |name: &str| as_set(std::env::var(name));
         // SAFETY: a plain query of this process.
         let class = unsafe {
             use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
@@ -329,6 +380,10 @@ fn start() {
             Some(us) => format!("frames of {:.1} ms or more are said", f64::from(us) / 1e3),
             None => "off".to_owned(),
         };
+        let whole = crate::sparse::whole_said();
+        if whole.is_some() {
+            WHOLE_SAID.store(true, Relaxed);
+        }
         tracing::info!(
             "pacing settings at the first present: process priority class {} ({class:#x}); LARP_FRAME_RATE {}; \
              LARP_KEPT_MIPS_MB {} ({kept}); LARP_RT_WHOLE {} ({}); LARP_LONG_FRAME_MS: {long}",
@@ -336,7 +391,9 @@ fn start() {
             said("LARP_FRAME_RATE"),
             said("LARP_KEPT_MIPS_MB"),
             said("LARP_RT_WHOLE"),
-            crate::sparse::whole_said(),
+            whole.as_deref().unwrap_or(
+                "the device's tiled resources not asked yet: said in a line of its own at the first report after they are"
+            ),
         );
     });
 }
@@ -394,14 +451,48 @@ mod tests {
         d[COUNTED + C::MipReadBytes as usize] = 6_200_000;
         d[COUNTED + C::StorageRequests as usize] = 14;
         d[COUNTED + C::FeedUs as usize] = 1_100;
-        let line = line(52_300, 77, &d, 2, 3);
-        assert!(line.starts_with("long frame: 52.3 ms (frame 77), 5210 draws, 0 dropped, 0 submissions; "), "{line}");
+        let line = line(52_300, 77, &d, [40, 2], 3);
+        assert!(
+            line.starts_with(
+                "long frame: 52.3 ms (frame 77), 5210 draws, 0 dropped, 0 submissions; pipelines queued and not made 40, \
+                 being made now 2; long frames not said since the last line 3\n  stages, "
+            ),
+            "{line}"
+        );
+        assert!(line.lines().all(|l| l.len() <= 230), "{line}");
+        assert_eq!(line.lines().count(), 4, "{line}");
+        assert!(line.lines().skip(1).all(|l| l.starts_with("  ") && !l.starts_with("   ")), "{line}");
         assert!(line.contains("preparing 9.1 ms (copies 0.0 ms 1.25 MB, 0 heap passes 0.0 ms)"), "{line}");
         assert!(line.contains("thread/drain/slot/worker 0/0/0/8"), "{line}");
         assert!(line.contains("0 reads 6.20 MB"), "{line}");
         assert!(line.contains("storage requests 14 with 0.00 MB"), "{line}");
         assert!(line.contains("title textures fed 0 with 0.00 MB in 1.1 ms"), "{line}");
-        assert!(line.ends_with("pipelines being made 2; long frames not said since the last line 3"), "{line}");
+        assert!(line.ends_with("chunks mapped 0, unmapped 0; record read sleeps 0"), "{line}");
+    }
+
+    #[test]
+    fn a_variable_is_said_as_the_environment_has_it() {
+        assert_eq!(as_set(Ok(" 30 ".to_owned())), "\"30\"");
+        assert_eq!(as_set(Err(std::env::VarError::NotPresent)), "not set in the environment");
+        assert!(as_set(Err(std::env::VarError::NotUnicode("x".into()))).ends_with("(not Unicode)"));
+    }
+
+    #[test]
+    fn no_more_than_twenty_lines_between_two_reports() {
+        let start = Instant::now();
+        let mut frames = Frames { last: [0; FIGURES], limit: Limit::default(), unsaid: 0, lines: [0; 2] };
+        // A long frame every 300 ms: the second's limit never refuses one.
+        let mut said = 0;
+        for i in 0..30 {
+            if frames.allow(start + Duration::from_millis(i * 300)) {
+                frames.lines[0] += 1;
+                said += 1;
+            }
+        }
+        assert_eq!(said, LINES_A_REPORT);
+        // A report takes the count.
+        frames.lines = [0; 2];
+        assert!(frames.allow(start + Duration::from_secs(10)));
     }
 
     #[test]
