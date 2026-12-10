@@ -61,6 +61,51 @@ struct Sampler {
     minute_ms: f32,
     emitted: Option<Instant>,
     presents: VecDeque<(Instant, u64)>,
+    /// Title frames counted since the first, and those a whole tick late.
+    pace: PaceCount,
+}
+
+/// How well title frames keep to the frame clock's interval: every frame
+/// since the first is counted, so a whole run's share on time can be read
+/// off the last record (`scripts/lock-report.py`).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct PaceCount {
+    frames: u64,
+    /// Within [`ON_PACE_MS`] of the interval.
+    on_pace: u64,
+    /// Half an interval late or more: a tick was missed.
+    missed: u64,
+}
+
+/// How far from the interval a frame may be and still count as on pace.
+const ON_PACE_MS: f32 = 2.0;
+
+impl PaceCount {
+    fn add(&mut self, ms: f32, interval_ms: f32) {
+        self.frames += 1;
+        if (ms - interval_ms).abs() <= ON_PACE_MS {
+            self.on_pace += 1;
+        }
+        if ms >= interval_ms * 1.5 {
+            self.missed += 1;
+        }
+    }
+}
+
+/// The share of the last minute's frames within [`ON_PACE_MS`] of
+/// `interval_ms`, in percent, and how many of them missed a tick.
+fn minute_pace(minute: &VecDeque<f32>, interval_ms: f32) -> Option<(f64, u64)> {
+    if minute.is_empty() || interval_ms <= 0.0 {
+        return None;
+    }
+    let mut count = PaceCount::default();
+    for &ms in minute {
+        count.add(ms, interval_ms);
+    }
+    Some((
+        count.on_pace as f64 * 100.0 / count.frames as f64,
+        count.missed,
+    ))
 }
 
 fn clamp_interval_ms(raw: Option<&str>) -> u64 {
@@ -163,6 +208,7 @@ pub(crate) fn frame() {
         minute_ms: 0.0,
         emitted: None,
         presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+        pace: PaceCount::default(),
     });
     if s.has_last {
         let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
@@ -172,6 +218,8 @@ pub(crate) fn frame() {
         }
         s.minute.push_back(ms);
         s.minute_ms += ms;
+        s.pace
+            .add(ms, crate::frame::pace_interval().as_secs_f32() * 1000.0);
         while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
             s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
         }
@@ -258,6 +306,11 @@ struct Snapshot {
     vram: Option<[f64; 4]>, // [used, target, budget, shared]
     pipelines: [u64; 3],    // [ready, compiling, queued]
     pools_mb: Vec<(&'static str, f64)>,
+    /// The frame clock's interval in ms, and whether a cap sets it.
+    pace_ms: f64,
+    capped: bool,
+    minute_pace: Option<(f64, u64)>,
+    pace: PaceCount,
 }
 
 fn build_record(s: &Sampler, now: Instant) -> String {
@@ -269,6 +322,7 @@ fn build_record(s: &Sampler, now: Instant) -> String {
         .map_or(0, |t0| now.duration_since(*t0).as_millis() as u64);
 
     let (inst_fps, inst_ms) = compute_rate_and_frame_ms(&s.times);
+    let pace_ms = crate::frame::pace_interval().as_secs_f64() * 1000.0;
     let sec = LAST_SECOND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -316,6 +370,10 @@ fn build_record(s: &Sampler, now: Instant) -> String {
         vram,
         pipelines,
         pools_mb,
+        pace_ms,
+        capped: crate::frame::cap_interval().is_some(),
+        minute_pace: minute_pace(&s.minute, pace_ms as f32),
+        pace: s.pace,
     })
 }
 
@@ -411,7 +469,22 @@ fn format_snapshot(snap: &Snapshot) -> String {
         out.push(':');
         push_f64(&mut out, mb, 1);
     }
-    out.push_str("}}");
+    out.push_str("},\"pace_ms\":");
+    push_f64(&mut out, snap.pace_ms, 3);
+    let _ = write!(out, ",\"pace_capped\":{},\"on_pace_pct\":", snap.capped);
+    push_opt_f64(&mut out, snap.minute_pace.map(|m| m.0), 3);
+    out.push_str(",\"missed_minute\":");
+    match snap.minute_pace {
+        Some((_, missed)) => {
+            let _ = write!(out, "{missed}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"frames_total\":{},\"on_pace_total\":{},\"missed_total\":{}}}",
+        snap.pace.frames, snap.pace.on_pace, snap.pace.missed
+    );
     out
 }
 
@@ -449,6 +522,27 @@ mod tests {
     }
 
     #[test]
+    fn frames_count_as_on_pace_late_or_missed() {
+        let mut count = PaceCount::default();
+        for ms in [33.3, 34.9, 31.5, 36.0, 50.0, 66.7] {
+            count.add(ms, 33.333);
+        }
+        assert_eq!(
+            count,
+            PaceCount {
+                frames: 6,
+                on_pace: 3,
+                missed: 2
+            }
+        );
+        let minute: VecDeque<f32> = [33.3, 33.4, 33.2, 66.7].into_iter().collect();
+        let (pct, missed) = minute_pace(&minute, 33.333).unwrap();
+        assert!((pct - 75.0).abs() < 1e-9);
+        assert_eq!(missed, 1);
+        assert!(minute_pace(&VecDeque::new(), 33.333).is_none());
+    }
+
+    #[test]
     fn json_formatting_and_escaping_are_valid() {
         let snap = Snapshot {
             ts_ms: 1_700_000_000_000,
@@ -474,12 +568,24 @@ mod tests {
             vram: Some([8.5, 11.0, 12.0, 0.2]),
             pipelines: [80000, 2, 10],
             pools_mb: vec![("streamed", 3200.5), ("textures", 1100.0)],
+            pace_ms: 33.333,
+            capped: true,
+            minute_pace: Some((99.5, 1)),
+            pace: PaceCount {
+                frames: 1000,
+                on_pace: 995,
+                missed: 1,
+            },
         };
         let json = format_snapshot(&snap);
         assert!(json.starts_with('{') && json.ends_with('}'));
         assert!(json.contains("\"fps\":33.33"));
         assert!(json.contains("\"fg_fps\":66.66"));
         assert!(json.contains("\"vram_pools\":{\"streamed\":3200.5,\"textures\":1100.0}"));
+        assert!(json.contains(
+            "\"pace_ms\":33.333,\"pace_capped\":true,\"on_pace_pct\":99.500,\"missed_minute\":1,\
+             \"frames_total\":1000,\"on_pace_total\":995,\"missed_total\":1}"
+        ));
 
         let mut escaped = String::new();
         push_json_str(&mut escaped, "a\"b\\c\n");
