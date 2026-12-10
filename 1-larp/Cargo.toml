@@ -83,3 +83,16 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# The Zen 3 build (`scripts\build-zen3.ps1`): release code generation for a
+# Ryzen 5000 CPU (`-C target-cpu=znver3`, which the script passes), in its
+# own folder (target\zen3\larp.exe) so it can be compared with the plain
+# release build. It runs only on Zen 3 or newer CPUs.
+[profile.zen3]
+inherits = "release"
+
+# The instrumented Zen 3 build for profile-guided optimization
+# (`scripts\build-zen3.ps1 -Pgo Instrument`): target\zen3-pgo-gen\larp.exe
+# writes its profile when the game exits. For gathering a profile only.
+[profile.zen3-pgo-gen]
+inherits = "release"
