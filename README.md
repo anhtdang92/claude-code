@@ -8,13 +8,15 @@ No game files and no prebuilt executables are in this repository.
 
 | Priority | Folder | Upstream | Commit | Focus |
 |---|---|---|---|---|
-| 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | f6ce6b99, v1.3.1-rc.3 (synced 2026-12-09) | General optimization, DLSS, HDR, ray tracing |
+| 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | 68ab8ca, v1.3.1-rc.4 (synced 2026-12-10) | General optimization, DLSS, HDR, ray tracing |
 | 2 | `2-LarpNvid/` | https://github.com/kayden1125/LarpNvid | 040943e | NVIDIA-specific optimization |
 | 3 | `3-VODKA/` | https://github.com/skuza-oss/vodka | 9ce1d88, v0.5.2 (added 2026-12-10) | NVIDIA-only CNF-based build: city CPU work, DLSS FG pacing, XeSS, launcher |
 | 5 | `5-CNF-larp-GTA-6/` | https://github.com/roystonfernz21/CNF-larp-GTA-6 | d6dfa46 | HDR and additional fixes |
 | 6 | `6-Acontese-Nvidia/` | https://github.com/baianoleek/Acontese-Nvidia | c1e5061 | NVIDIA-focused experimental fork |
 
-Snapshots taken 2026-12-06, except `3-VODKA/` (2026-12-10).
+Snapshots taken 2026-12-06, except `3-VODKA/` (2026-12-10). `1-larp/` was first taken at upstream
+main f6ce6b99 and brought to the v1.3.1-rc.4 tag (68ab8ca) on 2026-12-10, keeping the local
+changes below.
 
 ## Building `3-VODKA/`
 
@@ -57,19 +59,45 @@ WebView2: `pnpm install` and `pnpm tauri build` in `3-VODKA\launcher`. The build
   including a 5900X + RTX 4090 on Windows that ran slower and an RTX 3080 device removal after 1 h
   40 min. Compile-checked for Windows (see below); not yet built on Windows or run in the game.
   Compare runs with the flag unset and set to `1`, as below.
+  Carried onto rc.4 unchanged in behaviour; rc.4's new state recycling (`with_state_raw`) goes
+  through the same written-down list redirect as before.
+- Zen 3 build (opt-in): `1-larp/scripts/build-zen3.ps1` and the `zen3` and `zen3-pgo-gen` profiles
+  in `1-larp/Cargo.toml`. The normal `cargo build --release -p larp` is unchanged. See "Zen 3 build"
+  below. Not yet built on Windows or run in the game.
 
 ## Compile check
 
-On 2026-12-10, `1-larp/` (with the changes above) passed `cargo check --workspace --all-targets
+On 2026-12-10, `1-larp/` on rc.4 (with the changes above) passed `cargo check --workspace --all-targets
 --target x86_64-pc-windows-msvc` on Linux with Rust 1.98.1, with no errors or warnings, and clippy
 reported nothing in the new list files. The C and C++ parts (D3D12 Memory Allocator, mimalloc,
 blake3's assembly) and the replacement shaders were not built there, nothing was linked, and no
-tests were run. The first full build is on Windows.
+tests were run. The first full build is on Windows. The Zen 3 script and profiles were not run:
+`target-cpu` and PGO only change code generation, so `cargo check` cannot test them.
+
+## Zen 3 build
+
+Run these from a Developer PowerShell in `1-larp\`. A Zen 3 build runs only on Ryzen 5000 or newer.
+
+1. Plain build, for the baseline: `cargo build --release -p larp` (makes `target\release\larp.exe`).
+2. Zen 3 build: `.\scripts\build-zen3.ps1` (makes `target\zen3\larp.exe`, built with
+   `-C target-cpu=znver3`). Both find the replacement shaders in `target\shader-replace`.
+3. Optional PGO (profile-guided optimization), after step 2 has been measured:
+   1. Once: `rustup component add llvm-tools-preview` (the script does not install it).
+   2. `.\scripts\build-zen3.ps1 -Pgo Instrument` (makes `target\zen3-pgo-gen\larp.exe`, which runs
+      slower; do not measure with it). Play 15 to 20 minutes of normal city driving with it and quit
+      from the game's menu, so it writes its profile to `target\pgo-data`.
+   3. `.\scripts\build-zen3.ps1 -Pgo Optimize` (rebuilds `target\zen3\larp.exe` with that profile).
+4. Measure as below, with the binary as the one thing changed: the same route, the same launcher
+   settings and no `LARP_DEFER_LISTS`, twice with `target\release\larp.exe` and twice with
+   `target\zen3\larp.exe`. Copy each `larp.exe` aside before the next build, since the Optimize
+   step overwrites the Zen 3 one. Expect a few percent at most; a difference smaller than the gap
+   between your own repeat runs is no difference.
 
 ## Measuring a change
 
 1. Build once and use that same `larp.exe` for every run; only the environment variable changes
-   between the baseline and the flag-on runs. Do not rebuild in between.
+   between the baseline and the flag-on runs. Do not rebuild in between. (The Zen 3 comparison is
+   the one exception: there the binary is the variable, as in "Zen 3 build" above.)
 2. Run the same route with only one variable changed, each run with its own telemetry file:
    `set LARP_TELEMETRY_JSONL=logs\run-a.jsonl`, then `set LARP_SWAP_BUFFERS=4` (or
    `set LARP_DEFER_LISTS=1`) and `logs\run-b.jsonl`. Do each side twice, since city traffic is
