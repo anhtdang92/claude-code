@@ -3,17 +3,35 @@
 Source snapshots of NVIDIA-relevant forks of larp (GPL-3.0-or-later Xbox Series to Windows D3D12
 compatibility layer), one folder per fork, numbered by priority. Each folder started as a copy
 of the upstream default branch at the commit listed; upstream git history is not included.
-`1-larp/` is the working tree and has local changes (see below); the other three are unmodified.
+`1-larp/` is the working tree and has local changes (see below); the other folders are unmodified.
 No game files and no prebuilt executables are in this repository.
 
 | Priority | Folder | Upstream | Commit | Focus |
 |---|---|---|---|---|
 | 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | f6ce6b99, v1.3.1-rc.3 (synced 2026-12-09) | General optimization, DLSS, HDR, ray tracing |
 | 2 | `2-LarpNvid/` | https://github.com/kayden1125/LarpNvid | 040943e | NVIDIA-specific optimization |
+| 3 | `3-VODKA/` | https://github.com/skuza-oss/vodka | 9ce1d88, v0.5.2 (added 2026-12-10) | NVIDIA-only CNF-based build: city CPU work, DLSS FG pacing, XeSS, launcher |
 | 5 | `5-CNF-larp-GTA-6/` | https://github.com/roystonfernz21/CNF-larp-GTA-6 | d6dfa46 | HDR and additional fixes |
 | 6 | `6-Acontese-Nvidia/` | https://github.com/baianoleek/Acontese-Nvidia | c1e5061 | NVIDIA-focused experimental fork |
 
-Snapshots taken 2026-12-06.
+Snapshots taken 2026-12-06, except `3-VODKA/` (2026-12-10).
+
+## Building `3-VODKA/`
+
+VODKA is a complete fork built from the CNF build (`5-CNF-larp-GTA-6/`), not from `1-larp/`, so it
+builds and runs on its own, as `vodka.exe`, beside your other builds. On Windows, with Rust (rustup),
+Visual Studio Build Tools (C++ x64 workload and Windows SDK) and an x64 DXC installed:
+
+```powershell
+cd 3-VODKA
+.\scripts\build-release.ps1
+```
+
+The script needs a clean commit of this repository (or `-AllowDirty`). It writes
+`3-VODKA\dist\vodka-win64` and a ZIP; extract the ZIP outside the repository and follow VODKA's
+quick start in `3-VODKA/README.md`. The launcher (`vodka-launcher.exe`) also needs Node.js, pnpm and
+WebView2: `pnpm install` and `pnpm tauri build` in `3-VODKA\launcher`. The build ID embedded in
+`vodka.exe` is this repository's commit, not VODKA's. Not yet compiled from this repository.
 
 ## Local changes to `1-larp/`
 
@@ -65,7 +83,8 @@ Snapshots taken 2026-12-06.
 
 ## Not included
 
-- `recklessfish/CNF-Larp` (priority 3) and `milesahead/CNF-Larp` (priority 4): not found on GitHub.
+- `recklessfish/CNF-Larp` and `milesahead/CNF-Larp` (first listed as priorities 3 and 4): not found on
+  GitHub.
 - GIMZZY (priority 7): no repository by that name was found, only third-party derivatives.
 - AMD-specific forks: excluded on purpose.
 
