@@ -539,9 +539,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
+        crate::longframe::add(crate::longframe::C::TilesUnmapped, unmaps.len() as u64);
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
+        crate::longframe::add(crate::longframe::C::TilesMapped, maps.len() as u64);
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
     if geometry {
@@ -551,6 +553,28 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// For the pacing settings' line (`crate::longframe`): which buffers are reserved, as the
+/// device was found ([`tier`], which reads `LARP_RT_WHOLE`); `None` until it is asked, at the
+/// first reserved buffer wanted.
+pub(crate) fn whole_said() -> Option<String> {
+    whole_words(TIER.load(Ordering::Relaxed))
+}
+
+/// [`whole_said`] of a tier: each [`Class`] is reserved from its own ([`Class::tier`]).
+fn whole_words(tier: i32) -> Option<String> {
+    Some(match tier {
+        tier if tier < 0 => return None,
+        tier if tier < Class::Structures.tier().min(Class::Positions.tier()) => "no reserved buffers: all made whole".to_owned(),
+        tier if tier < Class::Geometry.tier() => format!(
+            "reserved buffers in use for ray tracing's structures and positions, streamed geometry's buffers made whole              (reserved from tier {}); tiled resources tier {tier}",
+            Class::Geometry.tier()
+        ),
+        tier => format!(
+            "reserved buffers in use for ray tracing's structures, positions and streamed geometry; tiled resources tier {tier}"
+        ),
+    })
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -629,6 +653,19 @@ pub(crate) fn counts(class: Class) -> Counts {
 #[cfg(test)]
 mod span_tests {
     use super::{round_up_to_chunk, span_chunks};
+
+    #[test]
+    fn the_pacing_line_says_which_buffers_are_reserved_at_each_tier() {
+        use super::whole_words;
+        assert_eq!(whole_words(-1), None);
+        assert_eq!(whole_words(0).as_deref(), Some("no reserved buffers: all made whole"));
+        let one = whole_words(1).unwrap();
+        assert!(one.contains("structures and positions, streamed geometry's buffers made whole") && one.ends_with("tier 1"), "{one}");
+        for tier in [2, 3, 4] {
+            let all = whole_words(tier).unwrap();
+            assert!(all.contains("positions and streamed geometry;") && all.ends_with(&format!("tier {tier}")), "{all}");
+        }
+    }
 
     #[test]
     fn rounds_nonempty_width_without_overflow() {

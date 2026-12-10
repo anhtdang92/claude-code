@@ -819,6 +819,55 @@ fn ownerless_cap() -> usize {
     })
 }
 
+/// How full the views' table is, for [`fill_line`]: placed views' shapes
+/// numbered, table entries of views without a resource kept, and placed
+/// views since the last line that found the shapes full (each took
+/// [`VIEWS`]' lock to become such an entry). Written under that lock, on
+/// the paths that number a new shape or make a new entry only.
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Whether the shapes have been full, and the entries without a resource at
+/// their cap, yet: each is told once.
+static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Tells once that `FILL_TOLD[which]` has happened.
+fn tell_once(which: usize, text: impl FnOnce() -> String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
+        tracing::warn!("{}", text());
+    }
+}
+
+/// Whether a line kept to one every `every` ms is due at `now`: the first
+/// caller at or past `next` moves it on.
+fn due(next: &std::sync::atomic::AtomicU64, now: u64, every: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = next.load(Relaxed);
+    now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
+}
+
+/// The text of [`fill_line`].
+fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
+    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
+    format!(
+        "views' table: placed views' shapes {shapes} of {SHAPES} ({:.1}%); entries without a resource {ownerless} \
+         ({cap}); placed views that found the shapes full since the last line: {full}",
+        shapes as f64 * 100.0 / SHAPES as f64,
+    )
+}
+
+/// One line every five minutes (all builds) on how full the views' table
+/// is: a long session slows as the shapes of placed views fill and new
+/// placed views then become entries under [`VIEWS`]' lock.
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !due(&NEXT, crate::host::now_ms(), 300_000) {
+        return;
+    }
+    let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
+    tracing::info!("{text}");
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -829,12 +878,15 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
+        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -854,9 +906,11 @@ impl Views {
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
+                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
                 self.free_ownerless(i, generation);
             }
+            FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         words
     }
@@ -1204,17 +1258,48 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
+///
+/// A reader shares a stripe with the writers of every slot the stripe's
+/// number in [`stripes`] apart: with 64 stripes any write among every 64th
+/// slot of every heap made a reader read again, and one whose writer was
+/// taken off its processor made it sleep ([`READ_SPINS`]); with 4096 that
+/// is one slot in 4096.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// The stripes at most (512 KiB of them), and without `LARP_RECORD_STRIPES`.
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+
+/// The stripes in use: `LARP_RECORD_STRIPES=<n>`, a power of two from 64
+/// (as before) to [`STRIPES`], which it is when unset. Read once, at the
+/// first record read or written: writers and readers must agree on it.
+fn stripes() -> usize {
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let said = std::env::var("LARP_RECORD_STRIPES").ok();
+        let n = stripes_said(said.as_deref());
+        if said.as_deref().is_some_and(|s| !s.trim().is_empty()) && said.as_deref().and_then(|s| s.trim().parse().ok()) != Some(n) {
+            tracing::warn!("LARP_RECORD_STRIPES: {said:?} is no power of two from 64 to {STRIPES}; {n} stripes are used");
+        }
+        n
+    });
+    *N
+}
+
+/// The stripes `LARP_RECORD_STRIPES` set to `said` asks for ([`stripes`]):
+/// [`STRIPES`] for anything but a power of two from 64 to [`STRIPES`].
+fn stripes_said(said: Option<&str>) -> usize {
+    match said.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(n) if n.is_power_of_two() && (64..=STRIPES).contains(&n) => n,
+        _ => STRIPES,
+    }
+}
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[(handle >> 5) as usize & (stripes() - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1237,6 +1322,10 @@ pub(crate) fn writing(handle: u64) -> Writing {
     stripe.fetch_add(1, Ordering::Relaxed);
     // The count is seen before any of the record's words.
     fence(Ordering::Release);
+    #[cfg(feature = "diagnostics")]
+    if direct_read() && direct_seen::written(handle) {
+        DIRECT_WRITTEN.fetch_add(1, Ordering::Relaxed);
+    }
     Writing(stripe)
 }
 
@@ -1286,9 +1375,157 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             spins_left -= 1;
             spin_loop();
         } else {
+            READ_SLEEPS.fetch_add(1, Ordering::Relaxed);
             sleep(std::time::Duration::from_millis(1));
         }
     }
+}
+
+/// Since the last line ([`read_sleeps_line`]): the 1 ms sleeps of
+/// [`read_record`], each a read whose stripe had a write under way for
+/// [`READ_SPINS`] spins (a writer taken off its processor), on whatever
+/// thread read (the recording threads at their binds, mostly).
+static READ_SLEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostics, since the last line: records of transient tables read with
+/// no stripe ([`direct_record`]) that the read by the stripe gave other
+/// words for.
+#[cfg(feature = "diagnostics")]
+static DIRECT_DIFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostics, since the last line: writes of the layer's ([`writing`]) at
+/// a record another thread read with no stripe a moment before
+/// ([`direct_seen`]). [`DIRECT_DIFFERED`] counts only a write that lands
+/// between a direct read and the read by the stripe right after it, which
+/// one at any other time passes by; this counts what `LARP_TABLE_DIRECT_READ`
+/// rests on, that the layer writes no record of a transient table in use.
+#[cfg(feature = "diagnostics")]
+static DIRECT_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The records read with no stripe of late ([`direct_record`]), for the
+/// layer's writes to be held against ([`DIRECT_WRITTEN`]): by slot, the
+/// record last read there, who read it and when. Diagnostics builds with
+/// `LARP_TABLE_DIRECT_READ` keep it; no lock, a word a slot.
+#[cfg(any(test, feature = "diagnostics"))]
+mod direct_seen {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// A write this long after the read at most is counted: a few frames,
+    /// longer than a list holds a transient table. A table's slots filled
+    /// again later by another thread's copies are not the layer writing
+    /// under a reader.
+    const NEAR_MS: u64 = 100;
+    const SLOTS: usize = 4096;
+    /// The low 32 bits of the record's slot number, the reader's thread
+    /// (8 bits), the milliseconds since the first read (24 bits); 0 for none.
+    static SEEN: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    /// This thread, in 8 bits (two threads in 256 share one: their writes
+    /// pass for the reader's own).
+    fn thread() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        thread_local! {
+            static ID: u64 = NEXT.fetch_add(1, Relaxed) & 0xff;
+        }
+        ID.with(|id| *id)
+    }
+
+    fn now() -> u64 {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_millis() as u64 & 0xff_ffff
+    }
+
+    fn slot(handle: u64) -> u64 {
+        (handle >> 5) & 0xffff_ffff
+    }
+
+    /// This thread read the record at `handle` with no stripe.
+    pub(super) fn read(handle: u64) {
+        let slot = slot(handle);
+        // (Never 0, which is none.)
+        let word = (slot << 32 | thread() << 24 | now()).max(1);
+        SEEN[slot as usize % SLOTS].store(word, Relaxed);
+    }
+
+    /// Whether another thread read the record at `handle` with no stripe
+    /// in the [`NEAR_MS`] before now: asked by a write of it.
+    pub(super) fn written(handle: u64) -> bool {
+        let slot = slot(handle);
+        let seen = SEEN[slot as usize % SLOTS].load(Relaxed);
+        if seen == 0 || seen >> 32 != slot {
+            return false;
+        }
+        (seen >> 24) & 0xff != thread() && (now().wrapping_sub(seen) & 0xff_ffff) <= NEAR_MS
+    }
+}
+
+/// [`READ_SLEEPS`] now, for the long frame's line (`crate::longframe`).
+pub(crate) fn read_sleeps() -> u64 {
+    READ_SLEEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The periodic line: the sleeps of record reads per frame
+/// ([`READ_SLEEPS`]; each stalls its thread for a millisecond or more), and
+/// in diagnostics builds the direct reads that differed
+/// ([`DIRECT_DIFFERED`]) and the layer's writes at records read direct
+/// ([`DIRECT_WRITTEN`]). Said when there was any; a debug line, so one of
+/// diagnostics builds (`larp_core::logging` caps the others at info).
+pub(crate) fn read_sleeps_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let sleeps = READ_SLEEPS.swap(0, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let (differed, written) = (DIRECT_DIFFERED.swap(0, Relaxed), DIRECT_WRITTEN.swap(0, Relaxed));
+    #[cfg(not(feature = "diagnostics"))]
+    let (differed, written) = (0u64, 0u64);
+    if sleeps + differed + written > 0 {
+        tracing::debug!(
+            "view records per frame: {:.2} sleeps of 1 ms in reads that waited for a write in their stripe ({sleeps} since \
+             the last line, {} stripes); records of transient tables read with no stripe that the read by the stripe gave \
+             other words for: {differed} (expected 0; a write is counted only if it lands between the two reads, so 0 \
+             alone does not clear LARP_TABLE_DIRECT_READ); writes of the layer's at a record another thread read with \
+             no stripe in the 100 ms before: {written} (expected 0: the layer writes no record of a transient table in \
+             use; both counted in diagnostics builds with LARP_TABLE_DIRECT_READ)",
+            sleeps as f64 / frames,
+            stripes(),
+        );
+    }
+}
+
+/// Whether the lists of transient tables read each record once and with no
+/// stripe (`LARP_TABLE_DIRECT_READ`, off unless set on): [`direct_record`].
+pub(crate) fn direct_read() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = larp_core::switch::on("LARP_TABLE_DIRECT_READ");
+        if on {
+            tracing::info!(
+                "LARP_TABLE_DIRECT_READ: the records of transient tables are read once an entry and with no stripe \
+                 (the layer writes none of them; a diagnostics build counts the writes that say otherwise in the line \
+                 \"view records per frame\")"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// The whole record at `handle`, an entry of a transient table in a view
+/// heap (32 bytes), read with no stripe: the layer writes no record there
+/// (its writes are at the slots the title's creates, copies and frees name,
+/// [`writing`]; a transient table is the title's fill's alone, which
+/// `crate::draw`'s lists rest on already), so there is no write of the
+/// layer's to meet half done, and against the title's own stores the read
+/// is [`read_words`]'s as [`read_record`]'s is. [`record_of`] and
+/// [`view_of`] say what the words name.
+pub(crate) fn direct_record(handle: u64) -> [u32; 8] {
+    let words = read_words::<8>(handle);
+    #[cfg(feature = "diagnostics")]
+    {
+        // A write between the two reads shows here; one at any other time
+        // while the table is in use shows at the write ([`direct_seen`]).
+        if read_record::<8>(handle) != words {
+            DIRECT_DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        direct_seen::read(handle);
+    }
+    words
 }
 
 /// The first `N` words at `handle`: at a 16-byte boundary (a slot of the
@@ -1480,6 +1717,15 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// [`view`] of a record whose words were read already ([`direct_record`]).
+pub(crate) fn view_of(words: &[u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = *words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -1508,7 +1754,12 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    record_of(&read_record::<8>(handle))
+}
+
+/// [`staged_record`] of a record whose words were read already.
+pub(crate) fn record_of(words: &[u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = *words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
@@ -1877,7 +2128,27 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn fill_line_is_due_once_per_interval() {
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert!(due(&next, 10, 300_000));
+        assert!(!due(&next, 10, 300_000));
+        assert!(!due(&next, 300_009, 300_000));
+        assert!(due(&next, 300_010, 300_000));
+        assert!(!due(&next, 300_011, 300_000));
+    }
+
+    #[test]
+    fn fill_text_names_counts_and_cap() {
+        let full = fill_text(SHAPES as u64, 1 << 20, 1 << 20, 42);
+        assert!(full.contains(&format!("shapes {SHAPES} of {SHAPES} (100.0%)")), "{full}");
+        assert!(full.contains("entries without a resource 1048576 (cap 1048576)"), "{full}");
+        assert!(full.ends_with("since the last line: 42"), "{full}");
+        let empty = fill_text(0, 0, 0, 0);
+        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

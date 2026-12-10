@@ -487,9 +487,14 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+
+/// [`MADE_BY`] now, for the long frame's line (`crate::longframe`).
+pub(crate) fn made_by() -> [u64; 4] {
+    MADE_BY.each_ref().map(|n| n.load(Relaxed))
+}
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -501,6 +506,10 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// A storage worker, having detiled a mip handle's upload
+    /// (`crate::mips::landed`, `LARP_MIP_PREMAKE`): before this the drain
+    /// that sent the upload made it.
+    Worker = 3,
 }
 
 impl Hosted {
@@ -861,7 +870,6 @@ fn read_late(late: &Late, by_drain: bool) {
         *state = Bytes::Reading;
     }
     let _zone = larp_tracy::zone!("texture events: detile");
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| {
@@ -925,7 +933,6 @@ fn read_late(late: &Late, by_drain: bool) {
         add(READ_RELEASED, 1);
         return;
     }
-    #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
@@ -3208,7 +3215,9 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// makes those slots and then sends the fill, both ahead of its lists.
 fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
     let mut unmade = Vec::new();
+    let began = std::time::Instant::now();
     let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
+    crate::longframe::add(crate::longframe::C::FeedUs, began.elapsed().as_micros() as u64);
     for resource in unmade {
         if crate::resource::host_copy_stated(resource) {
             #[cfg(feature = "diagnostics")]
@@ -3327,6 +3336,8 @@ fn feed_made(
                 .collect();
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
+            crate::longframe::add(crate::longframe::C::FeedTextures, 1);
+            crate::longframe::add(crate::longframe::C::FeedBytes, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
@@ -4108,8 +4119,26 @@ use at::*;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
+/// The count of every build that a count here also adds to, if any: the
+/// long frame's line (`crate::longframe`).
+#[inline]
+fn long(i: usize) -> Option<crate::longframe::C> {
+    use crate::longframe::C;
+    Some(match i {
+        EVENTS..LEFT_HOST_WRITTEN => C::TexEvents,
+        BYTES_AT_EVENT => C::TexThreadBytes,
+        BYTES_AT_DRAIN => C::TexDrainBytes,
+        DRAIN_READ_US => C::TexDrainUs,
+        COPIES => C::TexCopies,
+        _ => return None,
+    })
+}
+
 #[inline]
 fn add(i: usize, n: u64) {
+    if let Some(c) = long(i) {
+        crate::longframe::add(c, n);
+    }
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
@@ -4289,7 +4318,6 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4304,7 +4332,8 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
+         first, the texture thread/a drain/a bind or copy making a slot/a storage worker detiling a mip handle's \
+         upload (LARP_MIP_PREMAKE) {}, the host had no memory for {}, made with \
          another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
@@ -4317,7 +4346,7 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
