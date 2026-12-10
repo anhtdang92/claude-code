@@ -62,6 +62,22 @@ fn current_interval() -> Duration {
     paced(asked, CAP.load(Ordering::Relaxed))
 }
 
+/// The interval the title is paced by now (the cap's, or the title's own).
+/// Read without the clock's lock: a reader may see the interval from just
+/// before a change, which only telemetry and frame generation's estimate use.
+pub fn pace_interval() -> Duration {
+    current_interval()
+}
+
+/// The capped interval, when a frame-rate cap (`LARP_FRAME_RATE` or the
+/// title's setting) is set.
+pub fn cap_interval() -> Option<Duration> {
+    match CAP.load(Ordering::Relaxed) {
+        0 => None,
+        fps => Some(paced(Duration::ZERO, fps)),
+    }
+}
+
 /// The title's settings are about to be applied with this cap.
 pub fn set_cap(fps: u32) {
     let mut clock = clock();
@@ -192,7 +208,9 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        // `LARP_PACE_SPIN_US`: spin the end of the wait so the tick is not
+        // late by the OS sleep's wake-up delay (plain sleep when unset).
+        crate::precise::sleep(wait, crate::precise::pace_spin());
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };

@@ -8,7 +8,7 @@ No game files and no prebuilt executables are in this repository.
 
 | Priority | Folder | Upstream | Commit | Focus |
 |---|---|---|---|---|
-| 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | 68ab8ca, v1.3.1-rc.4 (synced 2026-12-10) | General optimization, DLSS, HDR, ray tracing |
+| 1 | `1-larp/` | https://github.com/larpcity/larp (formerly gamingwithhomie/larp) | v1.3.1-rc.4 (68ab8ca) plus main to b51fbc4 (synced 2026-12-10) | General optimization, DLSS, HDR, ray tracing |
 | 2 | `2-LarpNvid/` | https://github.com/kayden1125/LarpNvid | 040943e | NVIDIA-specific optimization |
 | 3 | `3-VODKA/` | https://github.com/skuza-oss/vodka | 9ce1d88, v0.5.2 (added 2026-12-10) | NVIDIA-only CNF-based build: city CPU work, DLSS FG pacing, XeSS, launcher |
 | 5 | `5-CNF-larp-GTA-6/` | https://github.com/roystonfernz21/CNF-larp-GTA-6 | d6dfa46 | HDR and additional fixes |
@@ -16,7 +16,9 @@ No game files and no prebuilt executables are in this repository.
 
 Snapshots taken 2026-12-06, except `3-VODKA/` (2026-12-10). `1-larp/` was first taken at upstream
 main f6ce6b99 and brought to the v1.3.1-rc.4 tag (68ab8ca) on 2026-12-10, keeping the local
-changes below.
+changes below. Later the same day it took upstream main's 207 commits after rc.4's merge base
+(`dd35cab..b51fbc4`: frame generation pacing fixes, the NVIDIA sun-shadow squares fix, shader and
+barrier fixes, CPU work cuts), applied on top so rc.4's release-only features stay.
 
 ## Building `3-VODKA/`
 
@@ -61,6 +63,15 @@ WebView2: `pnpm install` and `pnpm tauri build` in `3-VODKA\launcher`. The build
   Compare runs with the flag unset and set to `1`, as below.
   Carried onto rc.4 unchanged in behaviour; rc.4's new state recycling (`with_state_raw`) goes
   through the same written-down list redirect as before.
+- Steady 30 fps base for frame generation to 60 (all off by default, each its own switch):
+  `LARP_PACE_SPIN_US` (the title's frame clock spins the end of each tick instead of trusting the
+  OS sleep, `crates/larp-gpu/src/frame.rs` and `precise.rs`), `LARP_FG_SPIN_US` (the same for frame
+  generation's pacer, `dlssfg.rs`) and `LARP_FG_FIXED_STEP` (generated frames spaced by the cap's
+  33.3 ms while the title keeps to it, `dlssfg.rs`). Telemetry now also counts every title frame
+  as on pace (within 2 ms of the interval) or a missed tick, and `scripts/lock-report.py` reads a
+  run's share. `docs/launchers/7-Play-SeriesX-RTX4090-Lock30-FG60.bat` sets 4K from 1440p with
+  DLSS, `LARP_FRAME_RATE=30` and DLSS frame generation 2x, with the switches commented. Not yet
+  built on Windows or run in the game; see "Locking 30 fps" below.
 - Zen 3 build (opt-in): `1-larp/scripts/build-zen3.ps1` and the `zen3` and `zen3-pgo-gen` profiles
   in `1-larp/Cargo.toml`. The normal `cargo build --release -p larp` is unchanged. See "Zen 3 build"
   below. Not yet built on Windows or run in the game.
@@ -116,6 +127,33 @@ Run these from a Developer PowerShell in `1-larp\`. A Zen 3 build runs only on R
    saw an RTX 3080 device removal after 1h 40m with it on. Watch for visual corruption as well as
    fps: writes to descriptor tables 32 and 33 outside a rewrite are not locked yet. If either shows
    up, stop, unset the variable and send the log.
+
+## Locking 30 fps (base) with frame generation to 60
+
+Goal: 1440p rendered, DLSS to 4K, the title capped at 30 fps and DLSS frame generation 2x showing
+60. Nothing here has been run on an RTX 4090 yet; these runs decide whether a switch stays.
+
+1. Use `7-Play-SeriesX-RTX4090-Lock30-FG60.bat` (copy it into the Larp folder like the others). Set
+   the display to 60 Hz or 120 Hz, or use G-SYNC/VRR: 60 frames on a 144 Hz mode cannot be even.
+2. Warm the pipelines first: play until `pipelines_compiling` and `pipelines_queued` stay at 0 in
+   telemetry. The first run of a new build compiles shaders and will not hold 30.
+3. Baseline: all four pacing switches left commented. Drive the same city route for 10 minutes
+   after warm-up, then quit from the menu.
+4. Read the run: `python 1-larp\scripts\lock-report.py "<Larp folder>\logs\telemetry-*.jsonl"`.
+   It leaves out the first 120 s (`--warmup` to change) and prints the share of frames within 2 ms of
+   33.3 ms, how many missed a tick, the worst minute and the longest frame. 99.99% over 10 minutes
+   (18,000 frames) allows about 2 frames off pace. `frame clock: ... NOT capped` means
+   `LARP_FRAME_RATE` did not apply.
+5. Change one switch, same route, twice each: `LARP_PACE_SPIN_US=1500`, then add
+   `LARP_FG_FIXED_STEP=1`, then `LARP_FG_SPIN_US=1000`. Keep a switch only if its runs beat the
+   baseline by more than the gap between your two baseline runs. Watch CPU load: the spins hold a
+   thread busy for up to that many microseconds per frame.
+6. If missed ticks cluster in heavy city driving, the title is CPU-bound there and no pacing switch
+   fixes it: `missed_total` rising with `prep_ms` high is that case. `LARP_DEFER_LISTS` and the
+   Zen 3 build are the CPU-side experiments for it.
+7. Frame generation's own pacing: watch the shown rate with the F9 overlay or `fg_fps` in
+   telemetry (about 60). If it alternates short and long frames, try `LARP_FG_MIDFRAME=1` as a
+   separate run.
 
 ## Not included
 

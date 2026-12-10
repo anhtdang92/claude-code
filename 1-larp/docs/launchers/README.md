@@ -20,6 +20,7 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
 | `6-Play-SeriesX-RTX4090-5950X-64GB.bat` | Series X | `auto` | `auto` | Hardware profile for an RTX 4090, Ryzen 9 5950X and 64 GB: 4K, DLSS quality, HDR10, DLSS frame generation 2x, and a telemetry file per run (`logs\telemetry-*.jsonl`, needs a `larp.exe` built from this tree) |
+| `7-Play-SeriesX-RTX4090-Lock30-FG60.bat` | Series X | `auto` | `auto` | The same RTX 4090 profile with the title capped at 30 fps (`LARP_FRAME_RATE=30`) and DLSS frame generation 2x to 60, plus the pacing switches (`LARP_PACE_SPIN_US`, `LARP_FG_SPIN_US`, `LARP_FG_FIXED_STEP`, `LARP_FG_MIDFRAME`) left commented for A/B runs. Read how well a run kept to 30 with `scripts\lock-report.py` from the source tree, pointed at the Larp folder's `logs\telemetry-*.jsonl` |
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 

@@ -2388,8 +2388,11 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        // `LARP_FG_FIXED_STEP=1`: under a frame-rate cap the title's own
+        // clock spaces its frames, so the cap's interval is the step;
+        // a late title frame falls back to the measured one.
+        let cap = if fixed_step() { crate::frame::cap_interval() } else { None };
+        p.interval = next_interval(p.interval, p.step, cap);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2720,6 +2723,30 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether frame generation spaces pictures by the frame-rate cap's interval
+/// while the title keeps to it (`LARP_FG_FIXED_STEP`, off unless `1` or `on`).
+fn fixed_step() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_FIXED_STEP")
+            .is_ok_and(|v| matches!(v.trim(), "1") || v.trim().eq_ignore_ascii_case("on"));
+        tracing::info!(on, "frame generation: steps by the frame-rate cap (LARP_FG_FIXED_STEP)");
+        on
+    })
+}
+
+/// The next `Presenting::interval` after a title step of `step`: the cap's
+/// interval when one is given and the step was no more than a quarter late
+/// (an early step is the clock catching up after a late frame), else half
+/// the last interval and half the clamped step.
+fn next_interval(prev: Duration, step: Duration, cap: Option<Duration>) -> Duration {
+    let step = clamp_step(step);
+    match cap {
+        Some(cap) if step <= cap + cap / 4 => cap,
+        _ => (prev + step) / 2,
+    }
+}
+
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
@@ -2819,11 +2846,19 @@ fn pacer() {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
-                if at > now {
+                // `LARP_FG_SPIN_US`: the condition variable's wait can end a
+                // millisecond or more late; within the spin of the deadline,
+                // let go of the lock and spin to it, then look again.
+                let spin = crate::precise::fg_spin();
+                if at > now && !observing && !spin.is_zero() && at - now <= spin {
+                    drop(presenting);
+                    crate::precise::spin_until(at);
+                    held(&PRESENTING)
+                } else if at > now {
                     let wait = if observing {
                         (at - now).min(Duration::from_micros(500))
                     } else {
-                        at - now
+                        (at - now).saturating_sub(spin)
                     };
                     WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
@@ -3314,7 +3349,22 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline, next_interval};
+
+    #[test]
+    fn a_kept_cap_sets_the_step_and_a_late_frame_falls_back() {
+        let us = Duration::from_micros;
+        let cap = Some(us(33_333));
+        // On pace, early (catching up) or a little late: the cap.
+        assert_eq!(next_interval(us(40_000), us(33_400), cap), us(33_333));
+        assert_eq!(next_interval(us(40_000), us(20_000), cap), us(33_333));
+        assert_eq!(next_interval(us(33_333), us(41_000), cap), us(33_333));
+        // More than a quarter late: smoothed as without the switch.
+        assert_eq!(next_interval(us(33_333), us(66_667), cap), us(50_000));
+        // No cap: smoothed, with the step clamped.
+        assert_eq!(next_interval(us(33_333), us(33_333), None), us(33_333));
+        assert_eq!(next_interval(us(20_000), Duration::from_millis(1), None), us(12_000));
+    }
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
