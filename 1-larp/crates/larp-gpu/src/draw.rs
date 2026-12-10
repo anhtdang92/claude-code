@@ -1620,10 +1620,23 @@ fn table_constants(
         // The first copies in each 64 KiB of title memory, named: what the
         // title keeps there says what would let the view be bound.
         static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        // Once 32 are named the lock is not taken again: every later copy on
+        // the card would only find the list full.
+        static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
+        let mut named = if NAMED_FULL.load(Ordering::Relaxed) {
+            None
+        } else {
+            Some(NAMED.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        if let Some(named) = named.as_mut()
+            && named.len() < 32
+            && !named.contains(&(address >> 16))
+        {
             named.push(address >> 16);
+            if named.len() == 32 {
+                NAMED_FULL.store(true, Ordering::Relaxed);
+            }
             tracing::debug!(
                 "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
                  the copy of {start:#x}+{len:#x}",
@@ -5444,7 +5457,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+            // The list is made as a 7, which has DispatchMesh: no QueryInterface
+            // (and its AddRef and Release) at every mesh dispatch.
+            && match Ok::<_, ()>(&list.list7) {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
