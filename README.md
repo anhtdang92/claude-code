@@ -39,24 +39,32 @@ WebView2: `pnpm install` and `pnpm tauri build` in `3-VODKA\launcher`. The build
   `crates/larp-gpu/src/host.rs`, and `scripts/analisar-telemetria.py`. Off by default. Set
   `LARP_TELEMETRY_JSONL=<file>` to write one JSON line per interval (FPS, frame time, 1% lows, GPU
   time, RAM, VRAM, pipeline counts); `LARP_TELEMETRY_INTERVAL_MS` sets the interval (250 to 5000,
-  default 500). Not yet compiled for Windows or run in the game.
+  default 500). Compile-checked for Windows (see below); not yet built on Windows or run in the game.
 - `LARP_SWAP_BUFFERS` (2 to 8, default 2) in `crates/larp-gpu/src/host.rs`: the swap chain's back
   buffer count without a rebuild, to test the 2 versus 4 change from `5-CNF-larp-GTA-6/`. Ignored
-  when Streamline frame generation owns the swap chain (that path has `LARP_SL_BUFFERS`). Not yet
-  compiled for Windows or run in the game.
+  when Streamline frame generation owns the swap chain (that path has `LARP_SL_BUFFERS`).
+  Compile-checked for Windows (see below); not yet built on Windows or run in the game.
 - `docs/launchers/6-Play-SeriesX-RTX4090-5950X-64GB.bat`: a launcher profile for an RTX 4090,
   Ryzen 9 5950X and 64 GB of RAM. It only sets switches the layer already documents (4K, DLSS
   quality, HDR10, DLSS frame generation 2x, 24 compile threads) and writes a telemetry file per
   run. Not yet run on Windows.
 
-- `LARP_DEFER_LISTS` (off by default; `1` or `auto`), branch `perf/deferred-lists`: the title's list
+- `LARP_DEFER_LISTS` (off by default; `1` or `auto`), merged from branch `perf/deferred-lists`: the title's list
   calls are written down and translated by 8 threads of the layer's own on a 5950X. Taken from
   upstream larpcity/larp PR #3863 (open, opt-in, at `679812f`, written on `9b3d8db`), with the
   COM-pinning crash fix from VODKA v0.5.2 (`skuza-oss/vodka` `9ce1d88`): objects named in a written-down
   list are held with `AddRef` until it is translated. The PR's own testers report mixed results,
   including a 5900X + RTX 4090 on Windows that ran slower and an RTX 3080 device removal after 1 h
-  40 min. Not yet compiled for Windows or run in the game. Compare runs with the flag unset and set to
-  `1`, as below.
+  40 min. Compile-checked for Windows (see below); not yet built on Windows or run in the game.
+  Compare runs with the flag unset and set to `1`, as below.
+
+## Compile check
+
+On 2026-12-10, `1-larp/` (with the changes above) passed `cargo check --workspace --all-targets
+--target x86_64-pc-windows-msvc` on Linux with Rust 1.98.1, with no errors or warnings, and clippy
+reported nothing in the new list files. The C and C++ parts (D3D12 Memory Allocator, mimalloc,
+blake3's assembly) and the replacement shaders were not built there, nothing was linked, and no
+tests were run. The first full build is on Windows.
 
 ## Measuring a change
 
